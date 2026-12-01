@@ -1,87 +1,40 @@
 # PDFriend
 
-A free PDF editor that runs entirely in the browser. Files are never uploaded. All processing
-happens on your own computer through [MuPDF](https://mupdf.com) compiled to WebAssembly, so it
-can be hosted as a static site on GitHub Pages at no cost.
+**→ [pdfriend.github.io](https://pdfriend.github.io/)**
 
-## Features
+Tired of scouring the whole internet for a free website, with no sign-up, that does something as simple as editing a PDF? Me too.
 
-**Edit**
-- **True text editing**: click any line and retype it. The original glyphs are removed from the page
-  (not covered with a white box) and the new text is written into the page content in the
-  original embedded font. If that font is a subset missing some letters, the closest standard font
-  (Helvetica / Times / Courier, matching bold and italic) is used instead.
-- Add new text (real page text, selectable and searchable)
-- Insert images, and draw, type or upload a signature
-- Fill form fields (text, checkboxes, radio buttons, dropdowns)
-- Whiteout, and **true redaction** (permanently removes text, images and graphics under the box)
+I built this after trying to edit a PDF online. Site after site said it was free, until I'd finished my edits and clicked download. Then it was "sign up to continue" or "subscribe to download". So here's one that's actually free: no account, no paywall at the end, no catch.
 
-**Annotate**: highlight, underline, strike-out, freehand drawing, rectangles, ellipses, lines,
-arrows, sticky notes. You can select and delete annotations.
+It runs entirely in your browser, so your files never get uploaded anywhere.
 
-**Pages**: thumbnails with drag-to-reorder, rotate, delete, duplicate, insert blank, extract,
-merge other files in, split by ranges or every N pages.
+## What it can do
 
-**Convert**
-- PDF → Word (.docx), PNG/JPG, text, HTML, SVG
-- Images, Word, Excel, PowerPoint, EPUB, XPS, HTML, TXT → PDF (open them directly, or use *Files to PDF*)
+- **Edit existing text**: click a line and retype it. The old text is actually replaced, not covered with a white box, and the new text matches the original font where possible.
+- **Add text, images and signatures**: draw, type or upload your signature
+- **Fill in forms**: text fields, checkboxes, dropdowns
+- **Mark it up**: highlight, underline, strike out, pen, shapes, arrows, sticky notes
+- **Organise pages**: reorder, rotate, delete, duplicate, merge, split, extract
+- **Convert**: PDF to Word, images, text, HTML or SVG, and Word, Excel, PowerPoint, images and more to PDF
+- **Protect**: add or remove a password, black out (redact) parts for good, flatten
+- **Tidy up**: compress, add a watermark or page numbers, OCR scanned pages so they're searchable
+- Undo/redo, search, zoom, dark mode, and you can name the file before downloading
 
-**Optimise & secure**: compression (image downsampling, font subsetting, de-duplication),
-AES-256 password protection, removing a password (after opening with it), flattening,
-watermarks, page numbers, document properties, and OCR to make scanned PDFs searchable
-(Tesseract.js, loaded only when you use it).
-
-Undo/redo, search, bookmarks, zoom, print, keyboard shortcuts, and dark mode.
-
-## Run it locally
+## Run it yourself
 
 ```bash
 npm install
 npm run dev
 ```
 
-Open the URL Vite prints (usually http://localhost:5173).
+Every push to `main` deploys to GitHub Pages automatically.
 
-## Host it free on GitHub Pages
+## Heads up
 
-The workflow in `.github/workflows/deploy.yml` builds and publishes the site on every push to `main`
-(turn it on once under **Settings → Pages → Source: GitHub Actions**).
+- Text is edited one line at a time, and long edits don't re-flow the paragraph.
+- Fancy layouts (columns, tables) come out as plain paragraphs in PDF to Word.
+- Emoji and some symbols can show up blank in edited text.
 
-To get a clean address such as `https://pdfriend.github.io/` (without your username in it):
+## Credits
 
-1. Create a free GitHub organisation named `pdfriend` (github.com → your avatar → **Your organizations → New organization → Free**).
-2. Move this repository into it (**Settings → General → Transfer ownership**) and rename it to `pdfriend.github.io`.
-3. In the moved repository, set **Settings → Pages → Source: GitHub Actions**.
-
-The build uses relative paths (`base: "./"`), so it works under any repository name, or on a
-custom domain.
-
-## Licence
-
-MuPDF is licensed under the **GNU AGPL v3**, so this project must be AGPL too. That means
-anyone who uses your site is entitled to its source code. Keeping the GitHub repository public
-covers this. Add the licence on GitHub with *Add file → Create new file → name it `LICENSE` →
-Choose a licence template → GNU Affero General Public License v3.0*.
-
-## Known limits
-
-- Text editing works line by line. Editing a line that mixes several fonts or colours applies
-  the first one to the whole line, and long new text does not re-flow the paragraph below.
-- When a character isn't in the original font or the standard fonts (emoji, many symbols,
-  non-Latin scripts), it shows as blank.
-- PDF → Word keeps text, styles and images, but complex layouts (columns, tables) become
-  flowing paragraphs, as with every converter.
-- Office → PDF conversion is done by MuPDF and is good for text-heavy documents. Complex
-  spreadsheets and slide designs may shift.
-- Everything runs in the browser tab, so very large files (hundreds of MB) are limited by the
-  device's memory.
-
-## Project layout
-
-```
-src/pdf/worker.ts         MuPDF engine (runs in a Web Worker): editing, annotations, pages, conversion, saving
-src/pdf/client.ts         Promise-based bridge to the worker
-src/lib/files.ts          Downloads, zip, PDF→Word builder, OCR
-src/components/           Page view and on-page tools, sidebar, tools dialog, signature pad
-src/App.tsx               App shell, toolbar, shortcuts
-```
+Built on [MuPDF](https://mupdf.com), so this project is open source under the AGPL-3.0 licence.
