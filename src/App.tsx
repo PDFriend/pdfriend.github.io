@@ -283,7 +283,7 @@ export default function App() {
       onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files[0]; if (f) openFile(f); }}
     >
       <header className="topbar">
-        <div className="brand"><div className="brand-mark"><PenLine size={17} /></div><span>OpenPDF</span></div>
+        <div className="brand"><div className="brand-mark"><PenLine size={17} /></div><span>PDFriend</span></div>
         {doc && <button className="file-name" onClick={() => setRenameOpen(true)} title="Rename file">{doc.name}</button>}
         <button onClick={() => openFile()} title="Open (⌘O)"><FolderOpen size={16} /> <span className="lbl">Open</span></button>
         {doc && (

@@ -1,4 +1,4 @@
-# OpenPDF
+# PDFriend
 
 A free PDF editor that runs entirely in the browser. Files are never uploaded. All processing
 happens on your own computer through [MuPDF](https://mupdf.com) compiled to WebAssembly, so it
@@ -44,17 +44,14 @@ Open the URL Vite prints (usually http://localhost:5173).
 
 ## Host it free on GitHub Pages
 
-1. Create an empty repository on GitHub (for example `pdf-editor`).
-2. Push this folder to it:
-   ```bash
-   git add .
-   git commit -m "OpenPDF"
-   git remote add origin https://github.com/<you>/pdf-editor.git
-   git push -u origin main
-   ```
-3. On GitHub: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
-4. The workflow in `.github/workflows/deploy.yml` builds and publishes on every push to `main`.
-   Your site will be at `https://<you>.github.io/pdf-editor/`.
+The workflow in `.github/workflows/deploy.yml` builds and publishes the site on every push to `main`
+(turn it on once under **Settings → Pages → Source: GitHub Actions**).
+
+To get a clean address such as `https://pdfriend.github.io/` (without your username in it):
+
+1. Create a free GitHub organisation named `pdfriend` (github.com → your avatar → **Your organizations → New organization → Free**).
+2. Move this repository into it (**Settings → General → Transfer ownership**) and rename it to `pdfriend.github.io`.
+3. In the moved repository, set **Settings → Pages → Source: GitHub Actions**.
 
 The build uses relative paths (`base: "./"`), so it works under any repository name, or on a
 custom domain.
