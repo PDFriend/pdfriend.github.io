@@ -2,9 +2,9 @@
 
 **→ [pdfriend.github.io](https://pdfriend.github.io/)**
 
-Tired of scouring the whole internet for a free website, with no sign-up, that does something as simple as editing a PDF? Me too.
+Tired of scouring the internet for a free website that does something as simple as editing a PDF? Me too.
 
-I built this after trying to edit a PDF online. Site after site said it was free, until I'd finished my edits and clicked download. Then it was "sign up to continue" or "subscribe to download". So here's one that's actually free: no account, no paywall at the end, no catch.
+I built this after trying to edit a PDF online. Site after site said it was free, until I'd finished my edits and clicked download, only to be bombarded with a "sign up to continue" or "subscribe to download". So here's one that's actually free: no account, no paywall at the end, and no security concerns.
 
 It runs entirely in your browser, so your files never get uploaded anywhere.
 
@@ -37,4 +37,4 @@ Every push to `main` deploys to GitHub Pages automatically.
 
 ## Credits
 
-Built on [MuPDF](https://mupdf.com), so this project is open source under the AGPL-3.0 licence.
+Built on [MuPDF](https://mupdf.com), this project is open source under the AGPL-3.0 licence.
