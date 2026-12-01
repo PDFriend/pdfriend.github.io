@@ -1,8 +1,8 @@
 import {
-  ArrowRight, Circle, Download, Eraser, FilePlus, FolderOpen, Highlighter, Image as ImageIcon, LayoutGrid,
+  ArrowRight, Circle, Download, Eraser, FolderOpen, Highlighter, Image as ImageIcon, LayoutGrid,
   Minus, MousePointer2, MoveUpRight, PenLine, PenTool, Plus, Printer, Redo2, Search, ShieldOff, Signature,
   Square, SquarePen, StickyNote, Strikethrough, TextCursorInput, Type, Underline, Undo2, X, type LucideIcon,
-  Feather, FileStack, Lock, Repeat2, Sparkles, PenSquare,
+  Moon, Sun,
 } from "lucide-react";
 import "@fontsource-variable/fraunces/soft.css";
 import "@fontsource-variable/fraunces/soft-italic.css";
@@ -10,6 +10,7 @@ import "@fontsource-variable/nunito";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 import { PasswordPrompt, SaveDialog } from "./components/Modal";
+import { EditDemo } from "./components/EditDemo";
 import { PageView, type PendingImage } from "./components/PageView";
 import { Sidebar } from "./components/Sidebar";
 import { SignaturePad } from "./components/SignaturePad";
@@ -79,11 +80,19 @@ export default function App() {
   const [pwPrompt, setPwPrompt] = useState<{ bytes: Uint8Array; name: string; wrong: boolean } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try { return localStorage.getItem("theme") === "dark" ? "dark" : "light"; } catch { return "light"; }
+  });
   const [renameOpen, setRenameOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { warmUp().catch((e) => setToastMsg(e.message)); }, []);
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "dark" ? "#1f1813" : "#f6efe3");
+    try { localStorage.setItem("theme", theme); } catch { /* storage may be blocked */ }
+  }, [theme]);
   useEffect(() => {
     if (!toastMsg) return;
     const t = setTimeout(() => setToastMsg(null), 6000);
@@ -303,6 +312,11 @@ export default function App() {
             <button onClick={() => setToolsOpen(true)}><LayoutGrid size={16} /> <span className="lbl">All tools</span></button>
           </>
         )}
+        {!doc && <span className="spacer" />}
+        <button className="icon theme-toggle" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+          title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"} aria-label="Toggle dark mode">
+          {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+        </button>
       </header>
 
       {!doc ? (
@@ -384,36 +398,71 @@ export default function App() {
   );
 }
 
-const FEATURES: { icon: LucideIcon; title: string; text: string }[] = [
-  { icon: PenSquare, title: "True text editing", text: "Rewrite the words already on the page, in their own font." },
-  { icon: Repeat2, title: "Convert", text: "To Word, images, text, HTML and SVG, and back to PDF." },
-  { icon: Feather, title: "Sign & fill", text: "Signatures, form fields, images and little notes." },
-  { icon: FileStack, title: "Organise", text: "Merge, split, reorder, rotate and pull out pages." },
-  { icon: Lock, title: "Keep it private", text: "Passwords, real redaction, and nothing ever uploaded." },
-  { icon: Sparkles, title: "Tidy up", text: "Compress, OCR scans, add watermarks and page numbers." },
+const GROUPS: { title: string; text: string; items: string[] }[] = [
+  { title: "Sign and fill", text: "Draw, type or upload your signature and drop it where it goes. Fill in form fields and add images.",
+    items: ["Signatures", "Form fields", "Images"] },
+  { title: "Mark it up", text: "Leave notes for yourself or others, just like a pen on paper.",
+    items: ["Highlight", "Underline", "Strike out", "Pen", "Shapes", "Sticky notes"] },
+  { title: "Arrange the pages", text: "See every page at once. Drag to reorder, and put files together or take them apart.",
+    items: ["Merge", "Split", "Reorder", "Rotate", "Extract"] },
+  { title: "Convert", text: "Turn a PDF into an editable Word file or images, or make a PDF from almost anything.",
+    items: ["PDF to Word", "PDF to images", "Word, Excel, PowerPoint to PDF"] },
+  { title: "Keep it private", text: "Lock a file with a password, or black out details so they are truly removed, not just hidden.",
+    items: ["Passwords", "Redaction", "Flatten"] },
+  { title: "Finishing touches", text: "Shrink big files for email, number the pages, stamp a watermark or make scans searchable.",
+    items: ["Compress", "Page numbers", "Watermark", "OCR"] },
 ];
 
 function Welcome({ onOpen, onBlank, onTool, busy }: { onOpen: () => void; onBlank: () => void; onTool: (t: ToolId) => void; busy: boolean }) {
   return (
     <div className="welcome">
-      <div className="eyebrow">Free · private · open source</div>
-      <h1>Settle in and <em>edit any PDF</em></h1>
-      <p className="lede">Change existing text, sign, annotate, fill forms, reorganise pages and convert files. Everything happens right here in your browser. Your files never leave your computer.</p>
-      <div className="drop" onClick={onOpen} onKeyDown={(e) => e.key === "Enter" && onOpen()} role="button" tabIndex={0}>
-        <div className="drop-icon"><FolderOpen size={30} /></div>
-        <b>{busy ? "Loading…" : "Open a file or drop it here"}</b>
-        <span>PDF, Word, Excel, PowerPoint, images, EPUB, HTML, TXT</span>
+      <div className="home">
+        <section className="hero">
+          <div>
+            <p className="kicker">a small, free PDF editor</p>
+            <h1>Edit any PDF, <span className="scribble">comfortably</span>.</h1>
+            <p className="lede">
+              Fix a typo in a contract, sign a form, tidy up the pages or turn it into a Word file.
+              It all happens here on your own computer, so nothing gets uploaded.
+            </p>
+            <div className="hero-actions">
+              <button className="primary big" onClick={onOpen}><FolderOpen size={18} /> {busy ? "Opening…" : "Open a file"}</button>
+              <button className="text-link" onClick={onBlank}>start with a blank page</button>
+              <button className="text-link" onClick={() => onTool("topdf")}>turn files into a PDF</button>
+            </div>
+          </div>
+          <div className="desk" onClick={onOpen} onKeyDown={(e) => e.key === "Enter" && onOpen()} role="button" tabIndex={0} aria-label="Open a file">
+            <div className="sheet back" />
+            <div className="sheet front">
+              <span className="sheet-title">Drop a file<br />on the desk</span>
+              <span className="sheet-sub">PDFs, Word, Excel and PowerPoint files, images, EPUB, HTML or plain text.</span>
+              <span className="sheet-cta">or click to choose one <ArrowRight size={15} /></span>
+            </div>
+          </div>
+        </section>
+        <section className="showcase">
+          <div className="showcase-text">
+            <h2>Change the words that are already there</h2>
+            <p>
+              Most free editors only let you paste a white box over a mistake. Here you click a line and
+              retype it: the old words are really gone, and the new ones are set in the document's own font.
+            </p>
+          </div>
+          <EditDemo />
+        </section>
+        <section className="groups">
+          {GROUPS.map((g) => (
+            <div className="group" key={g.title}>
+              <h3>{g.title}</h3>
+              <p>{g.text}</p>
+              <ul>{g.items.map((i) => <li key={i}>{i}</li>)}</ul>
+            </div>
+          ))}
+        </section>
+        <footer className="home-foot">
+          <span>Free and open source</span><span>Built on MuPDF</span><span>Your files never leave this tab</span>
+        </footer>
       </div>
-      <div className="quick">
-        <button onClick={onBlank}><FilePlus size={16} /> Start a blank PDF</button>
-        <button onClick={() => onTool("topdf")}><ArrowRight size={16} /> Convert files to PDF</button>
-      </div>
-      <ul className="features">
-        {FEATURES.map((f) => (
-          <li key={f.title}><f.icon size={20} /><b>{f.title}</b><span>{f.text}</span></li>
-        ))}
-      </ul>
-      <p className="foot">Built on MuPDF (AGPL-3.0). Free and open source.</p>
     </div>
   );
 }
