@@ -9,7 +9,7 @@ type Mode = "draw" | "type" | "upload";
 export function SignaturePad({ onDone, onClose }: { onDone: (img: PendingImage) => void; onClose: () => void }) {
   const [mode, setMode] = useState<Mode>("draw");
   const [typed, setTyped] = useState("");
-  const [color, setColor] = useState("#10204a");
+  const [color, setColor] = useState("#3b2416");
   const ref = useRef<HTMLCanvasElement>(null);
   const drawing = useRef(false);
   const [empty, setEmpty] = useState(true);

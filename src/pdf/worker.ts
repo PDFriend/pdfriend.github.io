@@ -948,6 +948,13 @@ function redo() {
   return info();
 }
 
+/** Change the file name used for downloads. */
+function rename(name: string): DocInfo {
+  const clean = name.trim().replace(/[\\/:*?"<>|]+/g, "-").replace(/\.pdf$/i, "");
+  docName = (clean || "document") + ".pdf";
+  return info();
+}
+
 // ---------------------------------------------------------------- RPC
 
 const api = {
@@ -955,7 +962,7 @@ const api = {
   addAnnot, listAnnots, deleteAnnot, listWidgets, setWidget, rotatePages, deletePages, reorder,
   insertBlank, duplicatePage, mergeIn, extract, search, watermark, pageNumbers, addOcrLayer,
   getMetadata, setMetadata, save, exportImages, exportText, exportHtml, exportSvg, docxModel,
-  anyToPdf, undo, redo,
+  anyToPdf, undo, redo, rename,
 };
 export type WorkerApi = typeof api;
 

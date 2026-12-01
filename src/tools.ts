@@ -16,8 +16,8 @@ export interface ToolOptions {
 }
 
 export const defaultOptions: ToolOptions = {
-  color: "#d92d20",
-  highlight: "#ffe14d",
+  color: "#a0522d",
+  highlight: "#ffd666",
   width: 2,
   fill: false,
   font: "sans",

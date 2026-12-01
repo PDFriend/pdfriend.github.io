@@ -2,10 +2,14 @@ import {
   ArrowRight, Circle, Download, Eraser, FilePlus, FolderOpen, Highlighter, Image as ImageIcon, LayoutGrid,
   Minus, MousePointer2, MoveUpRight, PenLine, PenTool, Plus, Printer, Redo2, Search, ShieldOff, Signature,
   Square, SquarePen, StickyNote, Strikethrough, TextCursorInput, Type, Underline, Undo2, X, type LucideIcon,
+  Feather, FileStack, Lock, Repeat2, Sparkles, PenSquare,
 } from "lucide-react";
+import "@fontsource-variable/fraunces/soft.css";
+import "@fontsource-variable/fraunces/soft-italic.css";
+import "@fontsource-variable/nunito";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
-import { PasswordPrompt } from "./components/Modal";
+import { PasswordPrompt, SaveDialog } from "./components/Modal";
 import { PageView, type PendingImage } from "./components/PageView";
 import { Sidebar } from "./components/Sidebar";
 import { SignaturePad } from "./components/SignaturePad";
@@ -74,6 +78,8 @@ export default function App() {
   const [toolsOpen, setToolsOpen] = useState<ToolId | true | null>(null);
   const [pwPrompt, setPwPrompt] = useState<{ bytes: Uint8Array; name: string; wrong: boolean } | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -146,17 +152,27 @@ export default function App() {
     openBytes(await readFile(f), f.name);
   };
 
-  const save = useCallback(async () => {
-    if (!doc) return;
+  // Save opens the name dialog; the chosen name is kept for later saves and exports.
+  const save = useCallback(() => { if (doc) setSaveOpen(true); }, [doc]);
+
+  const saveAs = async (name: string) => {
+    setSaveOpen(false);
     setBusy("Saving");
     try {
-      download(doc.name, await pdf.save({}), "application/pdf");
+      const info = await pdf.rename(name);
+      setDoc(info);
+      download(info.name, await pdf.save({}), "application/pdf");
     } catch (e) {
       setToastMsg(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
-  }, [doc]);
+  };
+
+  const rename = async (name: string) => {
+    setRenameOpen(false);
+    setDoc(await pdf.rename(name));
+  };
 
   const print = async () => {
     const bytes = await pdf.save({});
@@ -225,7 +241,7 @@ export default function App() {
       if (mod && k === "f" && doc) { e.preventDefault(); searchRef.current?.focus(); return; }
       if (mod && (k === "=" || k === "+")) { e.preventDefault(); setZoom((z) => Math.min(4, z * 1.2)); return; }
       if (mod && k === "-") { e.preventDefault(); setZoom((z) => Math.max(0.25, z / 1.2)); return; }
-      if (typing || mod || !doc || toolsOpen || sigOpen) return;
+      if (typing || mod || !doc || toolsOpen || sigOpen || saveOpen || renameOpen) return;
       if (e.key === "Escape") { setTool("select"); return; }
       const t = TOOLBAR.find((b) => b !== "sep" && b.key === k);
       if (t && t !== "sep") chooseTool(t.id);
@@ -257,7 +273,8 @@ export default function App() {
       onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files[0]; if (f) openFile(f); }}
     >
       <header className="topbar">
-        <div className="brand"><PenLine size={20} /> <span>OpenPDF</span></div>
+        <div className="brand"><div className="brand-mark"><PenLine size={17} /></div><span>OpenPDF</span></div>
+        {doc && <button className="file-name" onClick={() => setRenameOpen(true)} title="Rename file">{doc.name}</button>}
         <button onClick={() => openFile()} title="Open (⌘O)"><FolderOpen size={16} /> <span className="lbl">Open</span></button>
         {doc && (
           <>
@@ -357,6 +374,8 @@ export default function App() {
         <ToolsDialog doc={doc ?? EMPTY_DOC} initial={toolsOpen === true ? undefined : toolsOpen} onClose={() => setToolsOpen(null)}
           run={run} setBusy={setBusy} toast={setToastMsg} openNew={(b, n) => openBytes(b, n)} />
       )}
+      {saveOpen && doc && <SaveDialog name={doc.name} onSave={saveAs} onCancel={() => setSaveOpen(false)} />}
+      {renameOpen && doc && <SaveDialog name={doc.name} title="Rename file" action="Rename" onSave={rename} onCancel={() => setRenameOpen(false)} />}
       {pwPrompt && <PasswordPrompt name={pwPrompt.name} wrong={pwPrompt.wrong} onCancel={() => setPwPrompt(null)} onSubmit={(pw) => openBytes(pwPrompt.bytes, pwPrompt.name, pw)} />}
       {busy && <div className="busy"><div className="spinner" />{busy}…</div>}
       {toastMsg && <div className="toast" role="status" onClick={() => setToastMsg(null)}>{toastMsg}</div>}
@@ -365,27 +384,34 @@ export default function App() {
   );
 }
 
+const FEATURES: { icon: LucideIcon; title: string; text: string }[] = [
+  { icon: PenSquare, title: "True text editing", text: "Rewrite the words already on the page, in their own font." },
+  { icon: Repeat2, title: "Convert", text: "To Word, images, text, HTML and SVG, and back to PDF." },
+  { icon: Feather, title: "Sign & fill", text: "Signatures, form fields, images and little notes." },
+  { icon: FileStack, title: "Organise", text: "Merge, split, reorder, rotate and pull out pages." },
+  { icon: Lock, title: "Keep it private", text: "Passwords, real redaction, and nothing ever uploaded." },
+  { icon: Sparkles, title: "Tidy up", text: "Compress, OCR scans, add watermarks and page numbers." },
+];
+
 function Welcome({ onOpen, onBlank, onTool, busy }: { onOpen: () => void; onBlank: () => void; onTool: (t: ToolId) => void; busy: boolean }) {
   return (
     <div className="welcome">
-      <h1>Edit any PDF, free.</h1>
-      <p className="lede">Change existing text, sign, annotate, fill forms, reorganise pages and convert files. Everything runs in your browser, so your files are never uploaded.</p>
+      <div className="eyebrow">Free · private · open source</div>
+      <h1>Settle in and <em>edit any PDF</em></h1>
+      <p className="lede">Change existing text, sign, annotate, fill forms, reorganise pages and convert files. Everything happens right here in your browser. Your files never leave your computer.</p>
       <div className="drop" onClick={onOpen} onKeyDown={(e) => e.key === "Enter" && onOpen()} role="button" tabIndex={0}>
-        <FolderOpen size={36} />
+        <div className="drop-icon"><FolderOpen size={30} /></div>
         <b>{busy ? "Loading…" : "Open a file or drop it here"}</b>
         <span>PDF, Word, Excel, PowerPoint, images, EPUB, HTML, TXT</span>
       </div>
       <div className="quick">
-        <button onClick={onBlank}><FilePlus size={16} /> Blank PDF</button>
+        <button onClick={onBlank}><FilePlus size={16} /> Start a blank PDF</button>
         <button onClick={() => onTool("topdf")}><ArrowRight size={16} /> Convert files to PDF</button>
       </div>
       <ul className="features">
-        <li><b>True text editing</b><span>Replaces the original text instead of covering it</span></li>
-        <li><b>Convert</b><span>To Word, images, text, HTML, SVG, and back to PDF</span></li>
-        <li><b>Sign & fill</b><span>Signatures, form fields, images, notes</span></li>
-        <li><b>Organise</b><span>Merge, split, reorder, rotate, extract</span></li>
-        <li><b>Secure</b><span>Passwords, permanent redaction, flattening</span></li>
-        <li><b>Optimise</b><span>Compression, OCR, watermarks, page numbers</span></li>
+        {FEATURES.map((f) => (
+          <li key={f.title}><f.icon size={20} /><b>{f.title}</b><span>{f.text}</span></li>
+        ))}
       </ul>
       <p className="foot">Built on MuPDF (AGPL-3.0). Free and open source.</p>
     </div>
