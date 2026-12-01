@@ -2,15 +2,57 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <meta name="description" content="Free, open-source PDF editor that runs entirely in your browser." />
-    <meta name="theme-color" content="#f6efe3" />
-    <script>try { if (localStorage.getItem("theme") === "dark") document.documentElement.dataset.theme = "dark"; } catch {}</script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PDFriend — a free, friendly PDF editor</title>
+    <title>PDFriend – Free PDF Editor, No Sign-Up | Edit PDF Text Online</title>
+    <meta name="description" content="Edit PDF text, sign, fill forms, merge, split, compress and convert PDFs for free. No sign-up, no watermark, no paywall at download. Files never leave your browser." />
+    <link rel="canonical" href="https://pdfriend.github.io/" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <meta name="theme-color" content="#f6efe3" />
+    <!-- Search Console verification goes here, e.g.
+    <meta name="google-site-verification" content="..." /> -->
+
+    <!-- Link previews (iMessage, WhatsApp, Slack, social media) -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="PDFriend" />
+    <meta property="og:url" content="https://pdfriend.github.io/" />
+    <meta property="og:title" content="PDFriend – a free PDF editor with no sign-up" />
+    <meta property="og:description" content="Edit existing text, sign, fill forms, merge, split and convert PDFs. Actually free: no account, no paywall when you download." />
+    <meta property="og:image" content="https://pdfriend.github.io/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "PDFriend",
+        "url": "https://pdfriend.github.io/",
+        "description": "Free online PDF editor with no sign-up. Edit PDF text, sign, fill forms, merge, split, compress and convert PDFs in your browser.",
+        "applicationCategory": "BusinessApplication",
+        "operatingSystem": "Any",
+        "browserRequirements": "Requires a modern web browser",
+        "isAccessibleForFree": true,
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+        "featureList": [
+          "Edit existing PDF text", "Sign PDFs", "Fill PDF forms", "Highlight and annotate", "Merge PDFs",
+          "Split PDFs", "Compress PDFs", "PDF to Word", "Word to PDF", "PDF to images", "Password protect PDFs",
+          "Redact PDFs", "OCR scanned PDFs"
+        ]
+      }
+    </script>
+    <script>try { if (localStorage.getItem("theme") === "dark") document.documentElement.dataset.theme = "dark"; } catch {}</script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Shown to crawlers and before the app loads; React replaces it. -->
+      <main style="max-width: 640px; margin: 64px auto; padding: 0 20px; font-family: Georgia, serif; color: #3b2a1e;">
+        <h1>PDFriend – a free PDF editor with no sign-up</h1>
+        <p>Edit PDF text, sign documents, fill in forms, highlight and annotate, merge, split, rotate and compress PDFs,
+          and convert PDF to Word or images. Free with no account and no paywall at download. Everything runs in your
+          browser, so files are never uploaded.</p>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

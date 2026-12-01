@@ -1,5 +1,6 @@
 import { Trash2 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { track } from "../lib/analytics";
 import { pdf } from "../pdf/client";
 import type { AnnotInfo, PageInfo, Point, Rect, TextLine, TextStyle, WidgetInfo } from "../pdf/types";
 import { DRAG_TOOLS, hexToRgb, type Tool, type ToolOptions } from "../tools";
@@ -184,7 +185,7 @@ export const PageView = memo(function PageView(p: Props) {
       const l = ed.line;
       const same = text === l.text && style.font === "original" && style.size === l.size && style.bold === l.bold &&
         style.italic === l.italic && style.color.every((v, i) => Math.abs(v - l.color[i]) < 0.01);
-      if (!same) p.run(() => pdf.editLine(index, l.id, text, style));
+      if (!same) { track("edit-text"); p.run(() => pdf.editLine(index, l.id, text, style)); }
     } else if (ed.kind === "new") {
       if (text.trim()) p.run(() => pdf.addText(index, ed.at, text, style));
     } else if (text.trim()) {

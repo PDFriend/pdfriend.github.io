@@ -16,6 +16,7 @@ import { PageView, type PendingImage } from "./components/PageView";
 import { Sidebar } from "./components/Sidebar";
 import { SignaturePad } from "./components/SignaturePad";
 import { ToolsDialog, type ToolId } from "./components/ToolsDialog";
+import { initAnalytics, track } from "./lib/analytics";
 import { download, OPENABLE, pickFiles, readFile } from "./lib/files";
 import { pdf, warmUp } from "./pdf/client";
 import type { DocInfo, Rect, SearchHit } from "./pdf/types";
@@ -88,7 +89,7 @@ export default function App() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { warmUp().catch((e) => setToastMsg(e.message)); }, []);
+  useEffect(() => { warmUp().catch((e) => setToastMsg(e.message)); initAnalytics(); }, []);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "dark" ? "#1f1813" : "#f6efe3");
@@ -140,6 +141,7 @@ export default function App() {
         return;
       }
       setPwPrompt(null);
+      track(name.toLowerCase().endsWith(".pdf") ? "open-pdf" : "open-other-file");
       setDoc(res);
       setHits([]);
       setQuery("");
@@ -172,6 +174,7 @@ export default function App() {
       const info = await pdf.rename(name);
       setDoc(info);
       download(info.name, await pdf.save({}), "application/pdf");
+      track("download");
     } catch (e) {
       setToastMsg(e instanceof Error ? e.message : String(e));
     } finally {

@@ -8,6 +8,7 @@ import { pdf } from "../pdf/client";
 import type { DocInfo } from "../pdf/types";
 import { hexToRgb } from "../tools";
 import { Modal } from "./Modal";
+import { track } from "../lib/analytics";
 
 interface Props {
   doc: DocInfo;
@@ -71,6 +72,7 @@ export function ToolsDialog(p: Props) {
     p.setBusy(label);
     try {
       await fn();
+      track(`tool-${tool ?? "unknown"}`);
     } catch (e) {
       p.toast(e instanceof Error ? e.message : String(e));
     } finally {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { pickFiles, readFile } from "../lib/files";
 import { Modal } from "./Modal";
+import { track } from "../lib/analytics";
 import type { PendingImage } from "./PageView";
 
 type Mode = "draw" | "type" | "upload";
@@ -53,6 +54,7 @@ export function SignaturePad({ onDone, onClose }: { onDone: (img: PendingImage) 
     const bin = atob(out.toDataURL("image/png").split(",")[1]);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    track("signature");
     onDone({ bytes, width: w, height: h, kind: "signature" });
   };
 
