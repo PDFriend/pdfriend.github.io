@@ -1,0 +1,983 @@
+/// <reference lib="webworker" />
+// All PDF work happens here, inside a Web Worker, using MuPDF compiled to WebAssembly.
+import * as mupdf from "mupdf";
+import type * as MuPDF from "mupdf";
+import type {
+  AnnotInfo, AnnotRequest, DocInfo, DocxBlock, DocxPage, DocxRun, OcrWord, OutFile, OutlineNode,
+  Point, Rect, RGB, SaveOptions, SearchHit, TextLine, TextStyle, WidgetInfo,
+} from "./types";
+
+
+type Matrix = MuPDF.Matrix;
+type PDFDocument = MuPDF.PDFDocument;
+type PDFPage = MuPDF.PDFPage;
+type Font = MuPDF.Font;
+type PDFObject = MuPDF.PDFObject;
+
+interface CachedLine extends TextLine {
+  origin: Point;
+  dir: Point;
+  font: Font;
+}
+
+let doc: PDFDocument | null = null;
+let docName = "document.pdf";
+let encrypted = false;
+let openPassword = "";
+let version = 0;
+const lineCache = new Map<number, CachedLine[]>();
+const fontRefCache = new Map<string, PDFObject>();
+
+function requireDoc(): PDFDocument {
+  if (!doc) throw new Error("No document is open");
+  return doc;
+}
+
+function changed(page?: number) {
+  version++;
+  if (page === undefined) lineCache.clear();
+  else lineCache.delete(page);
+}
+
+// Undo history is kept as whole-document snapshots. MuPDF's own journal does not cover its
+// internal font/image resource cache, so re-adding a font after an undo would point at a
+// deleted object. Reloading from a snapshot gives a clean document every time.
+const undoStack: Uint8Array[] = [];
+const redoStack: Uint8Array[] = [];
+const HISTORY_BYTES = 400 * 1024 * 1024;
+
+function snapshot(): Uint8Array {
+  return requireDoc().saveToBuffer("").asUint8Array().slice();
+}
+
+function load(bytes: Uint8Array) {
+  doc = new mupdf.PDFDocument(bytes);
+  fontRefCache.clear();
+  changed();
+}
+
+function trimHistory() {
+  let total = undoStack.reduce((s, b) => s + b.length, 0) + redoStack.reduce((s, b) => s + b.length, 0);
+  while (undoStack.length > 1 && (undoStack.length > 50 || total > HISTORY_BYTES)) total -= undoStack.shift()!.length;
+}
+
+/** Run a change as one undoable step. */
+function op<T>(_name: string, page: number | undefined, fn: (d: PDFDocument) => T): T {
+  const d = requireDoc();
+  const before = snapshot();
+  try {
+    const r = fn(d);
+    undoStack.push(before);
+    redoStack.length = 0;
+    trimHistory();
+    changed(page);
+    return r;
+  } catch (e) {
+    load(before); // roll back a half-applied change
+    throw e;
+  }
+}
+
+function loadPage(i: number): PDFPage {
+  return requireDoc().loadPage(i);
+}
+
+function apply(m: Matrix, p: Point): Point {
+  return [p[0] * m[0] + p[1] * m[2] + m[4], p[0] * m[1] + p[1] * m[3] + m[5]];
+}
+function applyVec(m: Matrix, p: Point): Point {
+  return [p[0] * m[0] + p[1] * m[2], p[0] * m[1] + p[1] * m[3]];
+}
+function fzToPdf(page: PDFPage): Matrix {
+  return mupdf.Matrix.invert(page.getTransform());
+}
+function num(n: number) {
+  return Number.isFinite(n) ? +n.toFixed(4) : 0;
+}
+function normRect(r: Rect): Rect {
+  return [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])];
+}
+
+// ---------------------------------------------------------------- conversion to PDF
+
+const MIME: Record<string, string> = {
+  pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+  bmp: "image/bmp", tif: "image/tiff", tiff: "image/tiff", webp: "image/webp", jxr: "image/jxr",
+  pnm: "image/x-portable-anymap", epub: "application/epub+zip", xps: "application/oxps", oxps: "application/oxps",
+  cbz: "application/x-cbz", fb2: "text/xml", html: "text/html", htm: "text/html", xhtml: "application/xhtml+xml",
+  txt: "text/plain", svg: "image/svg+xml",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+function magicFor(name: string) {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  return MIME[ext] ?? name;
+}
+
+function anyToPdf(bytes: Uint8Array, name: string): Uint8Array {
+  const magic = magicFor(name);
+  if (magic === "application/pdf") return bytes;
+  const src = mupdf.Document.openDocument(bytes, magic);
+  if (src.isPDF()) return bytes;
+  try {
+    src.layout(595, 842, 11); // A4 for reflowable documents (text, HTML, EPUB, Office)
+  } catch {
+    /* fixed-layout formats ignore this */
+  }
+  const buf = new mupdf.Buffer();
+  const writer = new mupdf.DocumentWriter(buf, "pdf", "compress");
+  const n = src.countPages();
+  for (let i = 0; i < n; i++) {
+    const page = src.loadPage(i);
+    const dev = writer.beginPage(page.getBounds());
+    page.run(dev, mupdf.Matrix.identity);
+    writer.endPage();
+  }
+  writer.close();
+  return buf.asUint8Array().slice();
+}
+
+// ---------------------------------------------------------------- document
+
+function outline(): OutlineNode[] {
+  const d = requireDoc();
+  const walk = (items: ReturnType<PDFDocument["loadOutline"]>): OutlineNode[] =>
+    (items ?? []).map((it) => ({
+      title: it.title ?? "",
+      page: it.page ?? (it.uri ? safeResolve(it.uri) : -1),
+      children: walk(it.down ?? []),
+    }));
+  try {
+    return walk(d.loadOutline());
+  } catch {
+    return [];
+  }
+}
+function safeResolve(uri: string) {
+  try {
+    return requireDoc().resolveLink(uri);
+  } catch {
+    return -1;
+  }
+}
+
+function info(): DocInfo {
+  const d = requireDoc();
+  const n = d.countPages();
+  const pages = [];
+  for (let i = 0; i < n; i++) {
+    const b = d.loadPage(i).getBounds();
+    pages.push({ width: b[2] - b[0], height: b[3] - b[1] });
+  }
+  return {
+    name: docName, pages, outline: outline(), canUndo: undoStack.length > 0, canRedo: redoStack.length > 0,
+    encrypted, version,
+  };
+}
+
+function open(bytes: Uint8Array, name: string, password?: string): DocInfo | { needsPassword: true } {
+  const pdfBytes = anyToPdf(bytes, name);
+  const d = new mupdf.PDFDocument(pdfBytes);
+  if (d.needsPassword()) {
+    if (!password || !d.authenticatePassword(password)) return { needsPassword: true };
+    encrypted = true;
+    openPassword = password;
+  } else {
+    encrypted = false;
+    openPassword = "";
+  }
+  docName = name.replace(/\.[^.]+$/, "") + ".pdf";
+  undoStack.length = 0;
+  redoStack.length = 0;
+  // Work on a decrypted copy; the original password is re-applied when saving.
+  load(encrypted ? d.saveToBuffer("encrypt=none").asUint8Array().slice() : pdfBytes);
+  return info();
+}
+
+function newBlank(): DocInfo {
+  const d = new mupdf.PDFDocument();
+  d.insertPage(-1, d.addPage([0, 0, 595, 842], 0, {}, ""));
+  docName = "untitled.pdf";
+  encrypted = false;
+  undoStack.length = 0;
+  redoStack.length = 0;
+  load(d.saveToBuffer("").asUint8Array().slice());
+  return info();
+}
+
+// ---------------------------------------------------------------- rendering
+
+function render(index: number, scale: number) {
+  const page = loadPage(index);
+  const pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
+  const w = pix.getWidth(), h = pix.getHeight(), stride = pix.getStride(), n = pix.getNumberOfComponents();
+  const src = pix.getPixels();
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    let s = y * stride, o = y * w * 4;
+    for (let x = 0; x < w; x++, s += n, o += 4) {
+      out[o] = src[s]; out[o + 1] = src[s + 1]; out[o + 2] = src[s + 2]; out[o + 3] = 255;
+    }
+  }
+  pix.destroy?.();
+  return { width: w, height: h, pixels: out };
+}
+
+// ---------------------------------------------------------------- text lines
+
+function fontTraits(font: Font) {
+  const name = font.getName().replace(/^[A-Z]{6}\+/, "");
+  const bold = font.isBold() || /bold|black|heavy|semibold|demi/i.test(name);
+  const italic = font.isItalic() || /italic|oblique/i.test(name);
+  const mono = font.isMono() || /courier|mono|consol|menlo/i.test(name);
+  const serif = !mono && !/sans|arial|helvetica|verdana|calibri|segoe|roboto/i.test(name) &&
+    (font.isSerif() || /times|serif|georgia|garamond|roman|minion|cambria|palatino|baskerville|book/i.test(name));
+  return { name, bold, italic, mono, serif };
+}
+
+function toRGB(c: number[]): RGB {
+  if (c.length === 1) return [c[0], c[0], c[0]];
+  if (c.length === 4) {
+    const k = c[3];
+    return [(1 - c[0]) * (1 - k), (1 - c[1]) * (1 - k), (1 - c[2]) * (1 - k)];
+  }
+  if (c.length >= 3) return [c[0], c[1], c[2]];
+  return [0, 0, 0];
+}
+
+function textLines(index: number): CachedLine[] {
+  const cached = lineCache.get(index);
+  if (cached) return cached;
+  const page = loadPage(index);
+  const lines: CachedLine[] = [];
+  let cur: { bbox: Rect; dir: Point; chars: { c: string; origin: Point; font: Font; size: number; color: number[] }[] } | null = null;
+  page.toStructuredText("preserve-whitespace").walk({
+    beginLine(bbox, _wmode, dir) {
+      cur = { bbox: bbox as Rect, dir: dir as Point, chars: [] };
+    },
+    onChar(c, origin, font, size, _quad, color) {
+      cur?.chars.push({ c, origin: origin as Point, font, size, color: color as number[] });
+    },
+    endLine() {
+      if (!cur || cur.chars.length === 0) return;
+      const text = cur.chars.map((ch) => ch.c).join("");
+      if (!text.trim()) return;
+      // Use the most common font in the line as its style.
+      const first = cur.chars.find((ch) => ch.c.trim()) ?? cur.chars[0];
+      const t = fontTraits(first.font);
+      lines.push({
+        id: lines.length, bbox: cur.bbox, text: text.replace(/\s+$/, ""), size: first.size,
+        fontName: t.name, color: toRGB(first.color), bold: t.bold, italic: t.italic, serif: t.serif,
+        mono: t.mono, origin: cur.chars[0].origin, dir: cur.dir, font: first.font,
+      });
+    },
+  });
+  lineCache.set(index, lines);
+  return lines;
+}
+
+function getTextLines(index: number): TextLine[] {
+  return textLines(index).map(({ origin: _o, dir: _d, font: _f, ...rest }) => rest);
+}
+
+// ---------------------------------------------------------------- content-stream helpers
+
+function ownResources(d: PDFDocument, page: PDFPage): PDFObject {
+  const pobj = page.getObject();
+  const own = pobj.get("Resources");
+  if (own.isDictionary()) return own;
+  const inherited = pobj.getInheritable("Resources");
+  const dict = d.newDictionary();
+  if (inherited.isDictionary()) inherited.forEach((v, k) => dict.put(k, v));
+  pobj.put("Resources", dict);
+  return pobj.get("Resources");
+}
+
+function addResource(d: PDFDocument, page: PDFPage, category: string, prefix: string, ref: PDFObject): string {
+  const res = ownResources(d, page);
+  let dict = res.get(category);
+  if (!dict.isDictionary()) {
+    res.put(category, d.newDictionary());
+    dict = res.get(category);
+  }
+  let i = 1;
+  while (!dict.get(prefix + i).isNull()) i++;
+  dict.put(prefix + i, ref);
+  return prefix + i;
+}
+
+function appendContent(d: PDFDocument, page: PDFPage, ops: string) {
+  const pobj = page.getObject();
+  const contents = pobj.get("Contents");
+  const arr = d.newArray();
+  arr.push(d.addStream("q\n", {}));
+  if (contents.isArray()) contents.forEach((v) => arr.push(v));
+  else if (!contents.isNull()) arr.push(contents);
+  arr.push(d.addStream("\nQ\n", {}));
+  arr.push(d.addStream(ops, {}));
+  pobj.put("Contents", arr);
+}
+
+const BASE14: Record<string, [string, string, string, string]> = {
+  sans: ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"],
+  serif: ["Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"],
+  mono: ["Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"],
+};
+function base14(family: "sans" | "serif" | "mono", bold: boolean, italic: boolean): Font {
+  return new mupdf.Font(BASE14[family][(bold ? 1 : 0) + (italic ? 2 : 0)]);
+}
+
+function canEncode(font: Font, text: string) {
+  for (const ch of text) {
+    if (ch === "\n" || ch === "\r") continue;
+    if (font.encodeCharacter(ch) <= 0 && ch !== " ") return false;
+  }
+  return true;
+}
+
+function fontRef(d: PDFDocument, font: Font): PDFObject {
+  const key = font.getName();
+  let ref = fontRefCache.get(key);
+  if (!ref) {
+    ref = d.addFont(font);
+    fontRefCache.set(key, ref);
+  }
+  return ref;
+}
+
+/** Write real, selectable text into the page content (not an annotation). Positions are in page (fz) space. */
+function writeText(
+  d: PDFDocument, page: PDFPage, origin: Point, dir: Point, text: string, font: Font, size: number,
+  color: RGB, extra = "",
+) {
+  const inv = fzToPdf(page);
+  const o = apply(inv, origin);
+  let v = applyVec(inv, dir);
+  const len = Math.hypot(v[0], v[1]) || 1;
+  v = [v[0] / len, v[1] / len];
+  const up: Point = [-v[1], v[0]];
+  const name = addResource(d, page, "Font", "FEd", fontRef(d, font));
+  let ops = `BT ${extra} /${name} ${num(size)} Tf ${color.map(num).join(" ")} rg\n`;
+  text.split(/\r?\n/).forEach((line, i) => {
+    const bx = o[0] - up[0] * i * size * 1.2, by = o[1] - up[1] * i * size * 1.2;
+    const hex = [...line].map((ch) => Math.max(0, font.encodeCharacter(ch)).toString(16).padStart(4, "0")).join("");
+    ops += `${num(v[0])} ${num(v[1])} ${num(up[0])} ${num(up[1])} ${num(bx)} ${num(by)} Tm <${hex}> Tj\n`;
+  });
+  ops += "ET\n";
+  appendContent(d, page, ops);
+}
+
+function chooseFont(style: TextStyle, original?: CachedLine): Font {
+  if (style.font === "original" && original) return original.font;
+  const fam = style.font === "original" ? (original?.mono ? "mono" : original?.serif ? "serif" : "sans") : style.font;
+  return base14(fam, style.bold, style.italic);
+}
+
+function removeText(page: PDFPage, rect: Rect, shrink = 0.2) {
+  const [x0, y0, x1, y1] = normRect(rect);
+  const h = y1 - y0;
+  const r = page.createAnnotation("Redact");
+  r.setRect([x0, y0 + h * shrink, x1, y1 - h * shrink]);
+  page.applyRedactions(false, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE);
+}
+
+/** True text editing: removes the original glyphs, then writes the replacement in the same place. */
+function editLine(index: number, lineId: number, newText: string, style: TextStyle) {
+  const line = textLines(index).find((l) => l.id === lineId);
+  if (!line) throw new Error("That line changed; click it again.");
+  return op("Edit text", index, (d) => {
+    const page = d.loadPage(index);
+    removeText(page, line.bbox);
+    if (!newText.trim()) return { fontUsed: "(deleted)" };
+    let font = chooseFont(style, line);
+    // An embedded font is often a subset that lacks new letters; fall back to a matching standard font.
+    if (style.font === "original" && (!canEncode(font, newText) || !tryFontRef(d, font))) {
+      font = base14(line.mono ? "mono" : line.serif ? "serif" : "sans", style.bold, style.italic);
+    }
+    writeText(d, page, line.origin, line.dir, newText, font, style.size, style.color);
+    return { fontUsed: font.getName() };
+  });
+}
+
+function tryFontRef(d: PDFDocument, font: Font) {
+  try {
+    fontRef(d, font);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function addText(index: number, at: Point, text: string, style: TextStyle) {
+  return op("Add text", index, (d) => {
+    const page = d.loadPage(index);
+    const font = chooseFont(style);
+    writeText(d, page, [at[0], at[1] + style.size * 0.8], [1, 0], text, font, style.size, style.color);
+  });
+}
+
+function whiteout(index: number, rect: Rect, color: RGB = [1, 1, 1]) {
+  return op("Whiteout", index, (d) => {
+    const page = d.loadPage(index);
+    const inv = fzToPdf(page);
+    const r = mupdf.Rect.transform(normRect(rect), inv);
+    appendContent(d, page, `${color.map(num).join(" ")} rg ${num(r[0])} ${num(r[1])} ${num(r[2] - r[0])} ${num(r[3] - r[1])} re f\n`);
+  });
+}
+
+function redact(index: number, rect: Rect) {
+  return op("Redact", index, (d) => {
+    const page = d.loadPage(index);
+    const a = page.createAnnotation("Redact");
+    a.setRect(normRect(rect));
+    page.applyRedactions(true, mupdf.PDFPage.REDACT_IMAGE_PIXELS, mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, mupdf.PDFPage.REDACT_TEXT_REMOVE);
+  });
+}
+
+/**
+ * Decode an image file for embedding. MuPDF drops the alpha channel of PNGs when embedding,
+ * so transparent images (signatures, logos) are split into colour + a separate soft mask.
+ */
+function pdfImage(bytes: Uint8Array): MuPDF.Image {
+  const img = new mupdf.Image(bytes);
+  const pix = img.toPixmap();
+  if (!pix.getAlpha()) return img;
+  const w = pix.getWidth(), h = pix.getHeight(), n = pix.getNumberOfComponents(), stride = pix.getStride();
+  const src = pix.getPixels();
+  const gray = n === 2;
+  const color = new mupdf.Pixmap(gray ? mupdf.ColorSpace.DeviceGray : mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], false);
+  const mask = new mupdf.Pixmap(mupdf.ColorSpace.DeviceGray, [0, 0, w, h], false);
+  const cs = color.getStride(), ms = mask.getStride();
+  const cp = color.getPixels(), mp = mask.getPixels();
+  const cn = gray ? 1 : 3;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const s = y * stride + x * n;
+      const a = src[s + n - 1];
+      mp[y * ms + x] = a;
+      for (let c = 0; c < cn; c++) {
+        // MuPDF pixmaps are premultiplied; undo that so edges keep their real colour.
+        cp[y * cs + x * cn + c] = a ? Math.min(255, Math.round((src[s + c] * 255) / a)) : 255;
+      }
+    }
+  }
+  return new mupdf.Image(color, new mupdf.Image(mask));
+}
+
+function insertImage(index: number, rect: Rect, bytes: Uint8Array) {
+  return op("Insert image", index, (d) => {
+    const page = d.loadPage(index);
+    const ref = d.addImage(pdfImage(bytes));
+    const name = addResource(d, page, "XObject", "ImEd", ref);
+    const inv = fzToPdf(page);
+    const r = mupdf.Rect.transform(normRect(rect), inv);
+    appendContent(d, page, `q ${num(r[2] - r[0])} 0 0 ${num(r[3] - r[1])} ${num(r[0])} ${num(r[1])} cm /${name} Do Q\n`);
+  });
+}
+
+// ---------------------------------------------------------------- annotations & forms
+
+function addAnnot(index: number, req: AnnotRequest) {
+  return op("Annotate", index, (d) => {
+    const page = d.loadPage(index);
+    switch (req.kind) {
+      case "highlight": case "underline": case "strikeout": case "squiggly": {
+        const quads = page.toStructuredText("").highlight(req.p, req.q);
+        if (!quads.length) throw new Error("No text under that selection.");
+        const type = { highlight: "Highlight", underline: "Underline", strikeout: "StrikeOut", squiggly: "Squiggly" }[req.kind] as MuPDF.PDFAnnotationType;
+        const a = page.createAnnotation(type);
+        a.setQuadPoints(quads);
+        a.setColor(req.color);
+        a.update();
+        break;
+      }
+      case "rect": case "ellipse": {
+        const a = page.createAnnotation(req.kind === "rect" ? "Square" : "Circle");
+        a.setRect(normRect(req.rect));
+        a.setColor(req.color);
+        a.setBorderWidth(req.width);
+        if (req.fill) a.setInteriorColor(req.fill);
+        a.update();
+        break;
+      }
+      case "line": case "arrow": {
+        const a = page.createAnnotation("Line");
+        a.setLine(req.a, req.b);
+        a.setColor(req.color);
+        a.setBorderWidth(req.width);
+        if (req.kind === "arrow") a.setLineEndingStyles("None", "ClosedArrow");
+        a.update();
+        break;
+      }
+      case "ink": {
+        const a = page.createAnnotation("Ink");
+        a.setInkList(req.strokes);
+        a.setColor(req.color);
+        a.setBorderWidth(req.width);
+        a.update();
+        break;
+      }
+      case "note": {
+        const a = page.createAnnotation("Text");
+        a.setRect([req.point[0], req.point[1], req.point[0] + 20, req.point[1] + 20]);
+        a.setContents(req.text);
+        a.setColor(req.color);
+        a.update();
+        break;
+      }
+      case "stamp": {
+        const a = page.createAnnotation("Stamp");
+        a.setRect(normRect(req.rect));
+        a.setStampImage(pdfImage(req.image));
+        a.update();
+        break;
+      }
+    }
+  });
+}
+
+function listAnnots(index: number): AnnotInfo[] {
+  return loadPage(index).getAnnotations()
+    .map((a, i) => ({ index: i, type: a.getType(), rect: a.getBounds() as Rect, contents: safe(() => a.getContents(), "") }))
+    .filter((a) => a.type !== "Popup" && a.type !== "Link");
+}
+
+function deleteAnnot(index: number, annotIndex: number) {
+  return op("Delete annotation", index, (d) => {
+    const page = d.loadPage(index);
+    const a = page.getAnnotations()[annotIndex];
+    if (a) page.deleteAnnotation(a);
+  });
+}
+
+function safe<T>(fn: () => T, fallback: T): T {
+  try {
+    return fn();
+  } catch {
+    return fallback;
+  }
+}
+
+function listWidgets(index: number): WidgetInfo[] {
+  return loadPage(index).getWidgets().map((w, i) => {
+    const kind: WidgetInfo["kind"] = w.isText() ? "text" : w.isCheckbox() ? "checkbox" : w.isRadioButton() ? "radio"
+      : w.isComboBox() ? "combo" : w.isListBox() ? "list" : w.isPushButton() ? "button"
+      : w.getFieldType() === "signature" ? "signature" : "other";
+    return {
+      index: i, kind, name: safe(() => w.getName(), ""), value: safe(() => w.getValue(), ""),
+      rect: w.getBounds() as Rect, options: kind === "combo" || kind === "list" ? safe(() => w.getOptions(), []) : [],
+      readOnly: w.isReadOnly(), multiline: kind === "text" && w.isMultiline(),
+    };
+  });
+}
+
+function setWidget(index: number, widgetIndex: number, value: string | boolean) {
+  return op("Fill form", index, (d) => {
+    const w = d.loadPage(index).getWidgets()[widgetIndex];
+    if (!w) return;
+    if (w.isText()) w.setTextValue(String(value));
+    else if (w.isChoice()) w.setChoiceValue(String(value));
+    else if (w.isCheckbox() || w.isRadioButton()) w.toggle();
+    w.update();
+  });
+}
+
+// ---------------------------------------------------------------- pages
+
+function rotatePages(indices: number[], delta: number) {
+  return op("Rotate", undefined, (d) => {
+    for (const i of indices) {
+      const pobj = d.findPage(i);
+      const cur = pobj.getInheritable("Rotate");
+      const r = ((cur.isNumber() ? cur.asNumber() : 0) + delta + 360) % 360;
+      pobj.put("Rotate", r);
+    }
+  });
+}
+
+function deletePages(indices: number[]) {
+  return op("Delete pages", undefined, (d) => {
+    if (indices.length >= d.countPages()) throw new Error("A PDF needs at least one page.");
+    [...indices].sort((a, b) => b - a).forEach((i) => d.deletePage(i));
+  });
+}
+
+function reorder(order: number[]) {
+  return op("Reorder pages", undefined, (d) => d.rearrangePages(order));
+}
+
+function insertBlank(at: number) {
+  return op("Insert page", undefined, (d) => {
+    const ref = d.countPages() > 0 ? d.loadPage(Math.max(0, Math.min(at - 1, d.countPages() - 1))).getBounds() : [0, 0, 595, 842];
+    d.insertPage(at, d.addPage([0, 0, ref[2] - ref[0], ref[3] - ref[1]], 0, {}, ""));
+  });
+}
+
+function duplicatePage(i: number) {
+  return op("Duplicate page", undefined, (d) => {
+    const copy = new mupdf.PDFDocument(d.saveToBuffer(""));
+    const map = d.newGraftMap();
+    map.graftPage(i + 1, copy, i);
+    // Grafting copies the page content but not its annotations, so copy those across too.
+    const srcAnnots = copy.findPage(i).get("Annots");
+    if (srcAnnots.isArray()) {
+      const dst = d.findPage(i + 1);
+      const arr = d.newArray();
+      srcAnnots.forEach((a) => {
+        const subtype = a.resolve().get("Subtype");
+        if (subtype.isName() && (subtype.asName() === "Popup" || subtype.asName() === "Widget")) return;
+        const g = map.graftObject(a);
+        g.resolve().put("P", dst);
+        g.resolve().delete("Popup");
+        arr.push(g);
+      });
+      dst.put("Annots", arr);
+    }
+  });
+}
+
+function mergeIn(bytes: Uint8Array, name: string, at: number) {
+  return op("Insert document", undefined, (d) => {
+    const src = new mupdf.PDFDocument(anyToPdf(bytes, name));
+    if (src.needsPassword()) throw new Error(`${name} is password protected.`);
+    const map = d.newGraftMap();
+    const n = src.countPages();
+    const pos = at < 0 ? d.countPages() : at;
+    for (let i = 0; i < n; i++) map.graftPage(pos + i, src, i);
+    return n;
+  });
+}
+
+function extract(indices: number[]): Uint8Array {
+  const d = requireDoc();
+  const out = new mupdf.PDFDocument();
+  const map = out.newGraftMap();
+  indices.forEach((i, k) => map.graftPage(k, d, i));
+  return out.saveToBuffer("garbage=deduplicate,compress").asUint8Array().slice();
+}
+
+// ---------------------------------------------------------------- search
+
+function search(needle: string): SearchHit[] {
+  const d = requireDoc();
+  const hits: SearchHit[] = [];
+  if (!needle) return hits;
+  const n = d.countPages();
+  for (let i = 0; i < n; i++) {
+    const res = d.loadPage(i).search(needle, "");
+    if (!res.length) continue;
+    hits.push({
+      page: i,
+      rects: res.map((quads) => {
+        let r: Rect = [Infinity, Infinity, -Infinity, -Infinity];
+        for (const q of quads) {
+          const xs = [q[0], q[2], q[4], q[6]], ys = [q[1], q[3], q[5], q[7]];
+          r = [Math.min(r[0], ...xs), Math.min(r[1], ...ys), Math.max(r[2], ...xs), Math.max(r[3], ...ys)];
+        }
+        return r;
+      }),
+    });
+  }
+  return hits;
+}
+
+// ---------------------------------------------------------------- stamping (watermark, page numbers, OCR)
+
+function watermark(text: string, opts: { size: number; color: RGB; opacity: number; angle: number }) {
+  return op("Watermark", undefined, (d) => {
+    const font = base14("sans", true, false);
+    const gs = d.addObject({ Type: "ExtGState", ca: opts.opacity, CA: opts.opacity });
+    const n = d.countPages();
+    for (let i = 0; i < n; i++) {
+      const page = d.loadPage(i);
+      const b = page.getBounds();
+      const width = [...text].reduce((w, ch) => w + font.advanceGlyph(font.encodeCharacter(ch)), 0) * opts.size;
+      const rad = (opts.angle * Math.PI) / 180;
+      // fz space has y pointing down, so a visual counter-clockwise angle is a negative y component.
+      const dir: Point = [Math.cos(rad), -Math.sin(rad)];
+      const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+      const origin: Point = [cx - (dir[0] * width) / 2 - dir[1] * opts.size * 0.35, cy - (dir[1] * width) / 2 + dir[0] * opts.size * 0.35];
+      const gsName = addResource(d, page, "ExtGState", "GSEd", gs);
+      writeText(d, page, origin, dir, text, font, opts.size, opts.color, `/${gsName} gs`);
+    }
+  });
+}
+
+function pageNumbers(opts: { format: string; size: number; position: "bottom-center" | "bottom-right" | "top-right"; start: number }) {
+  return op("Page numbers", undefined, (d) => {
+    const font = base14("sans", false, false);
+    const n = d.countPages();
+    for (let i = 0; i < n; i++) {
+      const page = d.loadPage(i);
+      const b = page.getBounds();
+      const label = opts.format.replace("{n}", String(i + opts.start)).replace("{total}", String(n + opts.start - 1));
+      const width = [...label].reduce((w, ch) => w + font.advanceGlyph(font.encodeCharacter(ch)), 0) * opts.size;
+      const margin = 28;
+      const x = opts.position === "bottom-center" ? (b[0] + b[2] - width) / 2 : b[2] - margin - width;
+      const y = opts.position === "top-right" ? b[1] + margin : b[3] - margin;
+      writeText(d, page, [x, y], [1, 0], label, font, opts.size, [0.2, 0.2, 0.2]);
+    }
+  });
+}
+
+/** Adds an invisible text layer from OCR so scanned pages become searchable and selectable. */
+function addOcrLayer(index: number, words: OcrWord[]) {
+  return op("OCR", index, (d) => {
+    const page = d.loadPage(index);
+    const font = base14("sans", false, false);
+    for (const w of words) {
+      const [x0, y0, x1, y1] = w.bbox;
+      const h = y1 - y0;
+      const natural = [...w.text].reduce((s, ch) => s + font.advanceGlyph(font.encodeCharacter(ch)), 0) * h;
+      const scaleX = natural > 0 ? (x1 - x0) / natural : 1;
+      const inv = fzToPdf(page);
+      const o = apply(inv, [x0, y1 - h * 0.2]);
+      const name = addResource(d, page, "Font", "FEd", fontRef(d, font));
+      const hex = [...w.text].map((ch) => Math.max(0, font.encodeCharacter(ch)).toString(16).padStart(4, "0")).join("");
+      const v = applyVec(inv, [1, 0]);
+      const up: Point = [-v[1], v[0]];
+      appendContent(d, page, `BT 3 Tr /${name} ${num(h)} Tf ${num(scaleX * 100)} Tz ${num(v[0])} ${num(v[1])} ${num(up[0])} ${num(up[1])} ${num(o[0])} ${num(o[1])} Tm <${hex}> Tj ET\n`);
+    }
+  });
+}
+
+// ---------------------------------------------------------------- metadata
+
+const META_KEYS = ["Title", "Author", "Subject", "Keywords", "Creator", "Producer"];
+function getMetadata(): Record<string, string> {
+  const d = requireDoc();
+  return Object.fromEntries(META_KEYS.map((k) => [k, d.getMetaData("info:" + k) ?? ""]));
+}
+function setMetadata(meta: Record<string, string>) {
+  return op("Metadata", undefined, (d) => {
+    for (const k of META_KEYS) if (k in meta) d.setMetaData("info:" + k, meta[k]);
+  });
+}
+
+// ---------------------------------------------------------------- saving
+
+function downsampleImages(d: PDFDocument, maxDim: number, quality: number) {
+  const count = d.countObjects();
+  for (let i = 1; i < count; i++) {
+    try {
+      const obj = d.newIndirect(i);
+      if (!obj.isStream()) continue;
+      if (obj.get("Subtype").asName?.() !== "Image") continue;
+      if (obj.get("ImageMask").isBoolean() && obj.get("ImageMask").asBoolean()) continue;
+      if (!obj.get("Mask").isNull()) continue;
+      const rawLen = obj.readRawStream().getLength();
+      if (rawLen < 40_000) continue;
+      const img = d.loadImage(obj);
+      let pix = img.toPixmap();
+      const w = pix.getWidth(), h = pix.getHeight();
+      const cs = pix.getColorSpace();
+      if (!cs) continue;
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      const nw = Math.max(1, Math.round(w * scale)), nh = Math.max(1, Math.round(h * scale));
+      if (cs.getType() !== "RGB" && cs.getType() !== "Gray") pix = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB);
+      if (pix.getAlpha()) pix = pix.convertToColorSpace(pix.getColorSpace()!, false);
+      if (scale < 1) pix = pix.warp([[0, 0], [w, 0], [w, h], [0, h]], nw, nh);
+      const jpeg = pix.asJPEG(quality);
+      if (jpeg.length >= rawLen) continue;
+      obj.writeRawStream(jpeg);
+      obj.put("Filter", d.newName("DCTDecode"));
+      obj.delete("DecodeParms");
+      obj.delete("Decode");
+      obj.put("Width", pix.getWidth());
+      obj.put("Height", pix.getHeight());
+      obj.put("BitsPerComponent", 8);
+      obj.put("ColorSpace", d.newName(pix.getNumberOfComponents() === 1 ? "DeviceGray" : "DeviceRGB"));
+    } catch {
+      /* leave images we cannot process untouched */
+    }
+  }
+}
+
+function save(opts: SaveOptions = {}): Uint8Array {
+  const d = requireDoc();
+  // Work on a copy: garbage collection renumbers objects, which would break the live undo history.
+  const copy = new mupdf.PDFDocument(d.saveToBuffer(""));
+  if (opts.flatten) copy.bake(true, true);
+  const parts = ["garbage=deduplicate", "compress"];
+  if (opts.compress && opts.compress !== "none") {
+    copy.subsetFonts();
+    downsampleImages(copy, opts.compress === "strong" ? 1000 : 1800, opts.compress === "strong" ? 55 : 75);
+    parts.push("compress-images", "compress-fonts", "clean");
+  }
+  if (encrypted && !opts.removePassword && !opts.userPassword && !opts.ownerPassword) {
+    // Keep the original protection when saving a file that was opened with a password.
+    opts = { ...opts, userPassword: openPassword, ownerPassword: openPassword };
+  }
+  if (opts.userPassword || opts.ownerPassword) {
+    for (const p of [opts.userPassword, opts.ownerPassword]) if (p && p.includes(",")) throw new Error("Passwords cannot contain commas.");
+    parts.push("encrypt=aes-256");
+    if (opts.userPassword) parts.push(`user-password=${opts.userPassword}`);
+    parts.push(`owner-password=${opts.ownerPassword || opts.userPassword}`);
+  }
+  return copy.saveToBuffer(parts.join(",")).asUint8Array().slice();
+}
+
+// ---------------------------------------------------------------- exports
+
+const base = () => docName.replace(/\.pdf$/i, "");
+
+function exportImages(fmt: "png" | "jpg", dpi: number): OutFile[] {
+  const d = requireDoc();
+  const files: OutFile[] = [];
+  const s = dpi / 72;
+  for (let i = 0; i < d.countPages(); i++) {
+    const pix = d.loadPage(i).toPixmap(mupdf.Matrix.scale(s, s), mupdf.ColorSpace.DeviceRGB, false, true);
+    files.push({ name: `${base()}-page-${i + 1}.${fmt}`, data: (fmt === "png" ? pix.asPNG() : pix.asJPEG(90)).slice() });
+  }
+  return files;
+}
+
+function exportText(): OutFile[] {
+  const d = requireDoc();
+  let text = "";
+  for (let i = 0; i < d.countPages(); i++) text += d.loadPage(i).toStructuredText("preserve-whitespace").asText() + "\f\n";
+  return [{ name: `${base()}.txt`, data: new TextEncoder().encode(text) }];
+}
+
+function exportHtml(): OutFile[] {
+  const d = requireDoc();
+  let body = "";
+  for (let i = 0; i < d.countPages(); i++) body += d.loadPage(i).toStructuredText("preserve-images").asHTML(i);
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>${base()}</title><style>body{background:#eee}div[id^=page]{background:#fff;margin:16px auto;box-shadow:0 1px 4px #0003}</style></head><body>${body}</body></html>`;
+  return [{ name: `${base()}.html`, data: new TextEncoder().encode(html) }];
+}
+
+function exportSvg(): OutFile[] {
+  const d = requireDoc();
+  const files: OutFile[] = [];
+  for (let i = 0; i < d.countPages(); i++) {
+    const page = d.loadPage(i);
+    const buf = new mupdf.Buffer();
+    const w = new mupdf.DocumentWriter(buf, "svg", "text=text");
+    const dev = w.beginPage(page.getBounds());
+    page.run(dev, mupdf.Matrix.identity);
+    w.endPage();
+    w.close();
+    files.push({ name: `${base()}-page-${i + 1}.svg`, data: buf.asUint8Array().slice() });
+  }
+  return files;
+}
+
+function hex(c: RGB) {
+  return c.map((v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, "0")).join("");
+}
+
+/** Structured content for building a Word file on the main thread. */
+function docxModel(): DocxPage[] {
+  const d = requireDoc();
+  const pages: DocxPage[] = [];
+  for (let i = 0; i < d.countPages(); i++) {
+    const page = d.loadPage(i);
+    const b = page.getBounds();
+    const blocks: DocxBlock[] = [];
+    let para: DocxRun[] = [];
+    let indent = 0;
+    let lastLineBottom = 0;
+    let lastSize = 0;
+    let runKey = "";
+    const pushRun = (text: string, r: Omit<DocxRun, "text">) => {
+      const key = JSON.stringify(r);
+      if (key === runKey && para.length) para[para.length - 1].text += text;
+      else para.push({ text, ...r });
+      runKey = key;
+    };
+    const flush = () => {
+      if (para.some((r) => r.text.trim())) blocks.push({ type: "p", runs: para, indent });
+      para = [];
+      runKey = "";
+    };
+    page.toStructuredText("preserve-images,preserve-whitespace").walk({
+      onImageBlock(bbox, _t, image) {
+        flush();
+        try {
+          blocks.push({ type: "img", png: image.toPixmap().asPNG().slice(), width: bbox[2] - bbox[0], height: bbox[3] - bbox[1] });
+        } catch { /* skip images we cannot decode */ }
+      },
+      beginTextBlock() {
+        flush();
+        lastLineBottom = 0;
+      },
+      beginLine(bbox) {
+        // Lines in the same block become one paragraph, unless there is a clear vertical gap.
+        if (para.length && lastLineBottom && bbox[1] - lastLineBottom > lastSize * 0.9) flush();
+        if (!para.length) indent = Math.max(0, bbox[0] - b[0] - 72);
+        else if (para.length && !para[para.length - 1].text.endsWith(" ")) para[para.length - 1].text += " ";
+        lastLineBottom = bbox[3];
+      },
+      onChar(c, _o, font, size, _q, color) {
+        const t = fontTraits(font);
+        lastSize = size;
+        pushRun(c, {
+          size: Math.round(size * 2) / 2, bold: t.bold, italic: t.italic, color: hex(toRGB(color as number[])),
+          font: t.mono ? "Courier New" : t.serif ? "Times New Roman" : "Arial",
+        });
+      },
+      endTextBlock() {
+        flush();
+      },
+    });
+    flush();
+    pages.push({ width: b[2] - b[0], height: b[3] - b[1], blocks });
+  }
+  return pages;
+}
+
+// ---------------------------------------------------------------- undo / redo
+
+function undo() {
+  const prev = undoStack.pop();
+  if (prev) {
+    redoStack.push(snapshot());
+    load(prev);
+  }
+  return info();
+}
+function redo() {
+  const next = redoStack.pop();
+  if (next) {
+    undoStack.push(snapshot());
+    load(next);
+  }
+  return info();
+}
+
+// ---------------------------------------------------------------- RPC
+
+const api = {
+  open, newBlank, info, render, getTextLines, editLine, addText, whiteout, redact, insertImage,
+  addAnnot, listAnnots, deleteAnnot, listWidgets, setWidget, rotatePages, deletePages, reorder,
+  insertBlank, duplicatePage, mergeIn, extract, search, watermark, pageNumbers, addOcrLayer,
+  getMetadata, setMetadata, save, exportImages, exportText, exportHtml, exportSvg, docxModel,
+  anyToPdf, undo, redo,
+};
+export type WorkerApi = typeof api;
+
+function transferables(value: unknown, out: Transferable[] = [], depth = 0): Transferable[] {
+  if (depth > 4 || !value || typeof value !== "object") return out;
+  if (ArrayBuffer.isView(value)) {
+    if (value.buffer instanceof ArrayBuffer && !out.includes(value.buffer)) out.push(value.buffer);
+    return out;
+  }
+  for (const v of Object.values(value)) transferables(v, out, depth + 1);
+  return out;
+}
+
+self.onmessage = (e: MessageEvent<{ id: number; method: keyof WorkerApi; args: unknown[] }>) => {
+  const { id, method, args } = e.data;
+  try {
+    const fn = api[method] as (...a: unknown[]) => unknown;
+    const result = fn(...args);
+    (self as unknown as Worker).postMessage({ id, result }, transferables(result));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    (self as unknown as Worker).postMessage({ id, error: message });
+  }
+};
+(self as unknown as Worker).postMessage({ ready: true });

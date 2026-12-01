@@ -1,0 +1,393 @@
+import {
+  ArrowRight, Circle, Download, Eraser, FilePlus, FolderOpen, Highlighter, Image as ImageIcon, LayoutGrid,
+  Minus, MousePointer2, MoveUpRight, PenLine, PenTool, Plus, Printer, Redo2, Search, ShieldOff, Signature,
+  Square, SquarePen, StickyNote, Strikethrough, TextCursorInput, Type, Underline, Undo2, X, type LucideIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import "./App.css";
+import { PasswordPrompt } from "./components/Modal";
+import { PageView, type PendingImage } from "./components/PageView";
+import { Sidebar } from "./components/Sidebar";
+import { SignaturePad } from "./components/SignaturePad";
+import { ToolsDialog, type ToolId } from "./components/ToolsDialog";
+import { download, OPENABLE, pickFiles, readFile } from "./lib/files";
+import { pdf, warmUp } from "./pdf/client";
+import type { DocInfo, Rect, SearchHit } from "./pdf/types";
+import { defaultOptions, type Tool, type ToolOptions } from "./tools";
+
+const TOOLBAR: ({ id: Tool; label: string; icon: LucideIcon; key?: string } | "sep")[] = [
+  { id: "select", label: "Select & delete annotations", icon: MousePointer2, key: "v" },
+  { id: "editText", label: "Edit existing text", icon: SquarePen, key: "e" },
+  { id: "addText", label: "Add text", icon: Type, key: "t" },
+  "sep",
+  { id: "highlight", label: "Highlight text", icon: Highlighter, key: "h" },
+  { id: "underline", label: "Underline text", icon: Underline, key: "u" },
+  { id: "strikeout", label: "Strike out text", icon: Strikethrough, key: "s" },
+  "sep",
+  { id: "ink", label: "Draw", icon: PenTool, key: "d" },
+  { id: "rect", label: "Rectangle", icon: Square, key: "r" },
+  { id: "ellipse", label: "Ellipse", icon: Circle, key: "o" },
+  { id: "line", label: "Line", icon: Minus, key: "l" },
+  { id: "arrow", label: "Arrow", icon: MoveUpRight, key: "a" },
+  { id: "note", label: "Sticky note", icon: StickyNote, key: "n" },
+  "sep",
+  { id: "image", label: "Insert image", icon: ImageIcon, key: "i" },
+  { id: "signature", label: "Sign", icon: Signature, key: "g" },
+  { id: "forms", label: "Fill form fields", icon: TextCursorInput, key: "f" },
+  "sep",
+  { id: "whiteout", label: "Whiteout (cover area)", icon: Eraser, key: "w" },
+  { id: "redact", label: "Redact (permanently remove content)", icon: ShieldOff, key: "x" },
+];
+
+const HINTS: Partial<Record<Tool, string>> = {
+  editText: "Click any line of text to edit it. The original text is removed and yours is written in the same font when possible. Enter applies, Shift+Enter adds a line.",
+  addText: "Click where the text should start.",
+  highlight: "Drag across the text to highlight.",
+  underline: "Drag across the text to underline.",
+  strikeout: "Drag across the text to strike out.",
+  ink: "Draw freely on the page.",
+  note: "Click to place a sticky note.",
+  image: "Click or drag on the page to place the image.",
+  signature: "Click or drag on the page to place your signature.",
+  forms: "Type into the highlighted fields. Values are saved into the PDF.",
+  whiteout: "Drag a box to cover content with white.",
+  redact: "Drag a box. Everything under it is permanently removed: text, images and graphics.",
+  select: "Click an annotation to select it, then delete it.",
+};
+
+const EMPTY_DOC: DocInfo = { name: "document.pdf", pages: [], outline: [], canUndo: false, canRedo: false, encrypted: false, version: 0 };
+
+export default function App() {
+  const [doc, setDoc] = useState<DocInfo | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [tool, setTool] = useState<Tool>("editText");
+  const [opts, setOpts] = useState<ToolOptions>(defaultOptions);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [current, setCurrent] = useState(0);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [activeHit, setActiveHit] = useState(0);
+  const [pending, setPending] = useState<PendingImage | null>(null);
+  const [sigOpen, setSigOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState<ToolId | true | null>(null);
+  const [pwPrompt, setPwPrompt] = useState<{ bytes: Uint8Array; name: string; wrong: boolean } | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => { warmUp().catch((e) => setToastMsg(e.message)); }, []);
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = setTimeout(() => setToastMsg(null), 6000);
+    return () => clearTimeout(t);
+  }, [toastMsg]);
+
+  const scale = zoom * (96 / 72);
+
+  const refresh = useCallback(async () => {
+    const info = await pdf.info();
+    setDoc(info);
+    setCurrent((c) => Math.min(c, info.pages.length - 1));
+    setSelected((s) => s.filter((i) => i < info.pages.length));
+    return info;
+  }, []);
+
+  const run = useCallback(async (fn: () => Promise<unknown>, label?: string) => {
+    if (label) setBusy(label);
+    try {
+      await fn();
+      return true;
+    } catch (e) {
+      setToastMsg(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      await refresh().catch(() => {});
+      setBusy(null);
+    }
+  }, [refresh]);
+
+  const fitWidth = useCallback((info: DocInfo) => {
+    const el = scrollRef.current;
+    if (!el || !info.pages.length) return;
+    const w = Math.max(...info.pages.map((p) => p.width));
+    setZoom(Math.min(2, Math.max(0.25, (el.clientWidth - 64) / (w * (96 / 72)))));
+  }, []);
+
+  const openBytes = useCallback(async (bytes: Uint8Array, name: string, password?: string) => {
+    setBusy(`Opening ${name}`);
+    try {
+      const res = await pdf.open(bytes, name, password);
+      if ("needsPassword" in res) {
+        setPwPrompt({ bytes, name, wrong: !!password });
+        return;
+      }
+      setPwPrompt(null);
+      setDoc(res);
+      setHits([]);
+      setQuery("");
+      setSelected([]);
+      setCurrent(0);
+      scrollRef.current?.scrollTo(0, 0);
+      requestAnimationFrame(() => fitWidth(res));
+    } catch (e) {
+      setToastMsg(`Couldn't open ${name}: ${e instanceof Error ? e.message : e}`);
+    } finally {
+      setBusy(null);
+    }
+  }, [fitWidth]);
+
+  const confirmDiscard = () => !doc?.canUndo || confirm("Discard your unsaved changes?");
+
+  const openFile = async (file?: File) => {
+    const f = file ?? (await pickFiles(OPENABLE))[0];
+    if (!f || !confirmDiscard()) return;
+    openBytes(await readFile(f), f.name);
+  };
+
+  const save = useCallback(async () => {
+    if (!doc) return;
+    setBusy("Saving");
+    try {
+      download(doc.name, await pdf.save({}), "application/pdf");
+    } catch (e) {
+      setToastMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }, [doc]);
+
+  const print = async () => {
+    const bytes = await pdf.save({});
+    const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/pdf" }));
+    if (!window.open(url)) download(doc!.name, bytes, "application/pdf");
+  };
+
+  const undo = useCallback(() => run(() => pdf.undo()), [run]);
+  const redo = useCallback(() => run(() => pdf.redo()), [run]);
+
+  const goTo = useCallback((page: number, rect?: Rect) => {
+    const el = scrollRef.current?.querySelector(`[data-page="${page}"]`) as HTMLElement | null;
+    if (!el || !scrollRef.current) return;
+    const offset = rect ? rect[1] * scale - 120 : -16;
+    scrollRef.current.scrollTo({ top: el.offsetTop + offset, behavior: "smooth" });
+    setCurrent(page);
+  }, [scale]);
+
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const mid = el.scrollTop + el.clientHeight / 3;
+    for (const p of el.querySelectorAll<HTMLElement>("[data-page]")) {
+      if (p.offsetTop + p.offsetHeight > mid) { setCurrent(+p.dataset.page!); break; }
+    }
+  };
+
+  const doSearch = async (q: string) => {
+    setQuery(q);
+    if (!q.trim()) { setHits([]); return; }
+    const res = await pdf.search(q);
+    setHits(res);
+    setActiveHit(0);
+    if (res.length) goTo(res[0].page, res[0].rects[0]);
+    else setToastMsg(`No matches for "${q}".`);
+  };
+  const flatHits = useMemo(() => hits.flatMap((h) => h.rects.map((r) => ({ page: h.page, r }))), [hits]);
+  const stepHit = (d: number) => {
+    if (!flatHits.length) return;
+    const i = (activeHit + d + flatHits.length) % flatHits.length;
+    setActiveHit(i);
+    goTo(flatHits[i].page, flatHits[i].r);
+  };
+
+  const chooseTool = useCallback(async (t: Tool) => {
+    setTool(t);
+    if (t === "signature") setSigOpen(true);
+    if (t === "image") {
+      const [f] = await pickFiles("image/png,image/jpeg,image/gif,image/webp,image/bmp");
+      if (!f) return;
+      const bytes = await readFile(f);
+      const bmp = await createImageBitmap(new Blob([bytes as BlobPart]));
+      setPending({ bytes, width: bmp.width, height: bmp.height, kind: "image" });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      const typing = (e.target as HTMLElement).closest?.("input, textarea, select, [contenteditable]");
+      const k = e.key.toLowerCase();
+      if (mod && k === "z" && !typing) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+      if (mod && k === "y" && !typing) { e.preventDefault(); redo(); return; }
+      if (mod && k === "s") { e.preventDefault(); save(); return; }
+      if (mod && k === "o") { e.preventDefault(); openFile(); return; }
+      if (mod && k === "f" && doc) { e.preventDefault(); searchRef.current?.focus(); return; }
+      if (mod && (k === "=" || k === "+")) { e.preventDefault(); setZoom((z) => Math.min(4, z * 1.2)); return; }
+      if (mod && k === "-") { e.preventDefault(); setZoom((z) => Math.max(0.25, z / 1.2)); return; }
+      if (typing || mod || !doc || toolsOpen || sigOpen) return;
+      if (e.key === "Escape") { setTool("select"); return; }
+      const t = TOOLBAR.find((b) => b !== "sep" && b.key === k);
+      if (t && t !== "sep") chooseTool(t.id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (doc?.canUndo) e.preventDefault(); };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [doc?.canUndo]);
+
+  const hitsByPage = useMemo(() => {
+    const m = new Map<number, Rect[]>();
+    hits.forEach((h) => m.set(h.page, h.rects));
+    return m;
+  }, [hits]);
+  const activeFlat = flatHits[activeHit];
+  const pendingUrl = useMemo(() => pending ? URL.createObjectURL(new Blob([pending.bytes as BlobPart])) : "", [pending]);
+
+  const showOpts = ["addText", "ink", "rect", "ellipse", "line", "arrow", "underline", "strikeout", "highlight", "note"].includes(tool);
+
+  return (
+    <div className="app"
+      onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragOver(true); } }}
+      onDragLeave={(e) => { if (!e.relatedTarget) setDragOver(false); }}
+      onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files[0]; if (f) openFile(f); }}
+    >
+      <header className="topbar">
+        <div className="brand"><PenLine size={20} /> <span>OpenPDF</span></div>
+        <button onClick={() => openFile()} title="Open (⌘O)"><FolderOpen size={16} /> <span className="lbl">Open</span></button>
+        {doc && (
+          <>
+            <button className="primary" onClick={save} title="Download PDF (⌘S)"><Download size={16} /> <span className="lbl">Save</span></button>
+            <span className="divider" />
+            <button className="icon" onClick={undo} disabled={!doc.canUndo} title="Undo (⌘Z)"><Undo2 size={16} /></button>
+            <button className="icon" onClick={redo} disabled={!doc.canRedo} title="Redo (⇧⌘Z)"><Redo2 size={16} /></button>
+            <span className="divider" />
+            <button className="icon" onClick={() => setZoom((z) => Math.max(0.25, z / 1.2))} title="Zoom out"><Minus size={16} /></button>
+            <button className="zoom" onClick={() => fitWidth(doc)} title="Fit width">{Math.round(zoom * 100)}%</button>
+            <button className="icon" onClick={() => setZoom((z) => Math.min(4, z * 1.2))} title="Zoom in"><Plus size={16} /></button>
+            <span className="divider" />
+            <div className="search">
+              <Search size={15} />
+              <input ref={searchRef} placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") { if (flatHits.length && query) stepHit(e.shiftKey ? -1 : 1); else doSearch(query); }
+                  if (e.key === "Escape") doSearch("");
+                }} />
+              {flatHits.length > 0 && <span className="count">{activeHit + 1}/{flatHits.length}</span>}
+              {query && <button className="icon" onClick={() => doSearch("")} aria-label="Clear search"><X size={14} /></button>}
+            </div>
+            <span className="spacer" />
+            <span className="page-ind">Page {current + 1} / {doc.pages.length}</span>
+            <button className="icon" onClick={print} title="Print"><Printer size={16} /></button>
+            <button onClick={() => setToolsOpen(true)}><LayoutGrid size={16} /> <span className="lbl">All tools</span></button>
+          </>
+        )}
+      </header>
+
+      {!doc ? (
+        <Welcome onOpen={() => openFile()} onBlank={async () => setDoc(await pdf.newBlank())} onTool={(t) => setToolsOpen(t)} busy={!!busy} />
+      ) : (
+        <div className="workspace">
+          <nav className="toolbar" aria-label="Editing tools">
+            {TOOLBAR.map((t, i) => t === "sep" ? <span key={i} className="sep" /> : (
+              <button key={t.id} className={tool === t.id ? "on" : ""} onClick={() => chooseTool(t.id)}
+                title={`${t.label}${t.key ? ` (${t.key.toUpperCase()})` : ""}`} aria-label={t.label}>
+                <t.icon size={18} />
+              </button>
+            ))}
+          </nav>
+          <Sidebar doc={doc} current={current} selected={selected} setSelected={setSelected} goTo={goTo} run={run} hits={hits}
+            onExtract={async (pages) => {
+              setBusy("Extracting");
+              try { download(doc.name.replace(/\.pdf$/i, "") + "-pages.pdf", await pdf.extract([...pages].sort((a, b) => a - b)), "application/pdf"); }
+              finally { setBusy(null); }
+            }} />
+          <main className="main">
+            <div className="optbar">
+              <span className="hint-text">{HINTS[tool] ?? ""}</span>
+              {showOpts && (
+                <div className="opts">
+                  {tool === "highlight" ? (
+                    <input type="color" value={opts.highlight} onChange={(e) => setOpts({ ...opts, highlight: e.target.value })} title="Highlight colour" />
+                  ) : (
+                    <input type="color" value={opts.color} onChange={(e) => setOpts({ ...opts, color: e.target.value })} title="Colour" />
+                  )}
+                  {["ink", "rect", "ellipse", "line", "arrow"].includes(tool) && (
+                    <label>Width <input type="range" min={0.5} max={12} step={0.5} value={opts.width} onChange={(e) => setOpts({ ...opts, width: +e.target.value })} /></label>
+                  )}
+                  {(tool === "rect" || tool === "ellipse") && (
+                    <label><input type="checkbox" checked={opts.fill} onChange={(e) => setOpts({ ...opts, fill: e.target.checked })} /> Fill</label>
+                  )}
+                  {tool === "addText" && (
+                    <>
+                      <select value={opts.font} onChange={(e) => setOpts({ ...opts, font: e.target.value as ToolOptions["font"] })}>
+                        <option value="sans">Sans</option><option value="serif">Serif</option><option value="mono">Mono</option>
+                      </select>
+                      <input type="number" min={4} max={200} value={opts.size} onChange={(e) => setOpts({ ...opts, size: +e.target.value || 12 })} title="Size" />
+                    </>
+                  )}
+                </div>
+              )}
+              {(tool === "image" || tool === "signature") && pending?.kind === tool && (
+                <div className="opts">
+                  <img className="pending-preview" src={pendingUrl} alt="" />
+                  <button onClick={() => (tool === "signature" ? setSigOpen(true) : chooseTool("image"))}>Change</button>
+                </div>
+              )}
+            </div>
+            <div className="scroller" ref={scrollRef} onScroll={onScroll}>
+              {doc.pages.map((pg, i) => (
+                <PageView key={i} index={i} page={pg} scale={scale} version={doc.version} tool={tool} opts={opts}
+                  hits={hitsByPage.get(i) ?? []}
+                  activeHit={activeFlat?.page === i ? flatHits.slice(0, activeHit).filter((h) => h.page === i).length : -1}
+                  pendingImage={pending?.kind === tool ? pending : null} run={run}
+                  onNeedImage={() => (tool === "signature" ? setSigOpen(true) : chooseTool("image"))} />
+              ))}
+            </div>
+          </main>
+        </div>
+      )}
+
+      {sigOpen && <SignaturePad onClose={() => setSigOpen(false)} onDone={(img) => { setPending(img); setSigOpen(false); setTool("signature"); }} />}
+      {toolsOpen && (doc || toolsOpen !== true) && (
+        <ToolsDialog doc={doc ?? EMPTY_DOC} initial={toolsOpen === true ? undefined : toolsOpen} onClose={() => setToolsOpen(null)}
+          run={run} setBusy={setBusy} toast={setToastMsg} openNew={(b, n) => openBytes(b, n)} />
+      )}
+      {pwPrompt && <PasswordPrompt name={pwPrompt.name} wrong={pwPrompt.wrong} onCancel={() => setPwPrompt(null)} onSubmit={(pw) => openBytes(pwPrompt.bytes, pwPrompt.name, pw)} />}
+      {busy && <div className="busy"><div className="spinner" />{busy}…</div>}
+      {toastMsg && <div className="toast" role="status" onClick={() => setToastMsg(null)}>{toastMsg}</div>}
+      {dragOver && <div className="drop-overlay">Drop to open</div>}
+    </div>
+  );
+}
+
+function Welcome({ onOpen, onBlank, onTool, busy }: { onOpen: () => void; onBlank: () => void; onTool: (t: ToolId) => void; busy: boolean }) {
+  return (
+    <div className="welcome">
+      <h1>Edit any PDF, free.</h1>
+      <p className="lede">Change existing text, sign, annotate, fill forms, reorganise pages and convert files. Everything runs in your browser, so your files are never uploaded.</p>
+      <div className="drop" onClick={onOpen} onKeyDown={(e) => e.key === "Enter" && onOpen()} role="button" tabIndex={0}>
+        <FolderOpen size={36} />
+        <b>{busy ? "Loading…" : "Open a file or drop it here"}</b>
+        <span>PDF, Word, Excel, PowerPoint, images, EPUB, HTML, TXT</span>
+      </div>
+      <div className="quick">
+        <button onClick={onBlank}><FilePlus size={16} /> Blank PDF</button>
+        <button onClick={() => onTool("topdf")}><ArrowRight size={16} /> Convert files to PDF</button>
+      </div>
+      <ul className="features">
+        <li><b>True text editing</b><span>Replaces the original text instead of covering it</span></li>
+        <li><b>Convert</b><span>To Word, images, text, HTML, SVG, and back to PDF</span></li>
+        <li><b>Sign & fill</b><span>Signatures, form fields, images, notes</span></li>
+        <li><b>Organise</b><span>Merge, split, reorder, rotate, extract</span></li>
+        <li><b>Secure</b><span>Passwords, permanent redaction, flattening</span></li>
+        <li><b>Optimise</b><span>Compression, OCR, watermarks, page numbers</span></li>
+      </ul>
+      <p className="foot">Built on MuPDF (AGPL-3.0). Free and open source.</p>
+    </div>
+  );
+}
