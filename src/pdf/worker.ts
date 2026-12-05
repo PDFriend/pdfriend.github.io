@@ -762,11 +762,18 @@ function pageFootprint(page: PDFPage) {
   return { b, H, body, footerTop, limit, topMargin };
 }
 
+interface PageForm {
+  name: string;
+  form: PDFObject;
+  /** Draw the original page between y0 and y1 (page space, y down), moved down by dy. */
+  slice: (y0: number, y1: number, dy: number) => string;
+}
+
 /**
- * Turn a page's content into a form XObject and return a helper that draws horizontal
- * slices of it, shifted vertically. Text stays real; nothing is rasterised.
+ * Turn a page's content into a form XObject that can be drawn in horizontal slices,
+ * shifted vertically, on this or another page. Text stays real; nothing is rasterised.
  */
-function pageAsForm(d: PDFDocument, page: PDFPage) {
+function pageAsForm(d: PDFDocument, page: PDFPage, name = "PgSp"): PageForm {
   const pobj = page.getObject();
   const b = page.getBounds();
   const contents = pobj.get("Contents");
@@ -778,31 +785,41 @@ function pageAsForm(d: PDFDocument, page: PDFPage) {
   const chunks = [enc.encode("q\n"), ...parts.flatMap((p) => [p, enc.encode("\n")]), enc.encode("Q\n")];
   const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
   chunks.reduce((o, c) => (bytes.set(c, o), o + c.length), 0);
-  const mediabox = pobj.getInheritable("MediaBox");
-  const form = d.addStream(bytes, { Type: "XObject", Subtype: "Form", BBox: mediabox, Resources: pobj.getInheritable("Resources") });
+  const form = d.addStream(bytes, {
+    Type: "XObject", Subtype: "Form", BBox: pobj.getInheritable("MediaBox"), Resources: pobj.getInheritable("Resources"),
+  });
   const inv = fzToPdf(page);
-  /** Draw the original page between y0 and y1 (page space, y down), moved down by dy. */
   const slice = (y0: number, y1: number, dy: number) => {
     if (y1 <= y0) return "";
     const r = mupdf.Rect.transform([b[0] - 2000, y0 + dy, b[2] + 2000, y1 + dy], inv);
     const v = applyVec(inv, [0, dy]);
-    return `q ${num(r[0])} ${num(r[1])} ${num(r[2] - r[0])} ${num(r[3] - r[1])} re W n 1 0 0 1 ${num(v[0])} ${num(v[1])} cm /PgSp Do Q\n`;
+    return `q ${num(r[0])} ${num(r[1])} ${num(r[2] - r[0])} ${num(r[3] - r[1])} re W n 1 0 0 1 ${num(v[0])} ${num(v[1])} cm /${name} Do Q\n`;
   };
-  const resources = () => d.addObject({ XObject: { PgSp: form } });
-  const setContent = (ops: string) => {
-    pobj.put("Contents", d.addStream(ops, {}));
-    pobj.put("Resources", resources());
-  };
-  const addPagesAfter = (index: number, pageOps: string[]) => {
-    const mb = [0, 1, 2, 3].map((i) => mediabox.get(i).asNumber()) as Rect;
-    const crop = pobj.getInheritable("CropBox");
-    pageOps.forEach((ops, k) => {
-      const np = d.addPage(mb, 0, resources(), ops);
-      if (!crop.isNull()) np.put("CropBox", crop);
-      d.insertPage(index + 1 + k, np);
-    });
-  };
-  return { slice, setContent, addPagesAfter };
+  return { name, form, slice };
+}
+
+function formResources(d: PDFDocument, forms: PageForm[]) {
+  return d.addObject({ XObject: Object.fromEntries(forms.map((f) => [f.name, f.form])) });
+}
+
+/** Replace a page's content with drawing commands that use the given forms. */
+function setPageContent(d: PDFDocument, page: PDFPage, ops: string, forms: PageForm[]) {
+  const pobj = page.getObject();
+  pobj.put("Contents", d.addStream(ops, {}));
+  pobj.put("Resources", formResources(d, forms));
+}
+
+/** Insert new pages (same size as `like`) after `index`. */
+function addPagesAfter(d: PDFDocument, like: PDFPage, index: number, pageOps: string[], forms: PageForm[]) {
+  const pobj = like.getObject();
+  const mediabox = pobj.getInheritable("MediaBox");
+  const mb = [0, 1, 2, 3].map((i) => mediabox.get(i).asNumber()) as Rect;
+  const crop = pobj.getInheritable("CropBox");
+  pageOps.forEach((ops, k) => {
+    const np = d.addPage(mb, 0, formResources(d, forms), ops);
+    if (!crop.isNull()) np.put("CropBox", crop);
+    d.insertPage(index + 1 + k, np);
+  });
 }
 
 /**
@@ -839,20 +856,16 @@ function insertSpace(index: number, cut: number, gap: number) {
     let ops = f.slice(-5000, y, 0); // everything above the cut stays put
     ops += f.slice(y, spills ? split : (footerTop ?? H + 5000), gap); // the part below moves down
     if (footerTop !== null) ops += f.slice(footerTop, H + 5000, 0); // footer stays at the bottom
-    f.setContent(ops);
-    if (spills) f.addPagesAfter(index, [f.slice(split, footerTop ?? H + 5000, topMargin - split)]);
+    setPageContent(d, page, ops, [f]);
+    if (spills) addPagesAfter(d, page, index, [f.slice(split, footerTop ?? H + 5000, topMargin - split)], [f]);
     return { newPage: spills };
   });
 }
 
 export interface Block { top: number; bottom: number }
+type Move = Block & { to: number };
 
-/**
- * The blocks a page can be rearranged by: questions, paragraphs and list items
- * (runs of lines separated by more than normal line spacing). The footer is left out.
- */
-function pageBlocks(index: number): { blocks: Block[]; limit: number; footerTop: number | null } {
-  const page = loadPage(index);
+function blocksOf(page: PDFPage) {
   const { body, footerTop, limit } = pageFootprint(page);
   const bands = contentBands(body);
   const gaps = bands.slice(0, -1).map((band, i) => bands[i + 1][0] - band[1]);
@@ -868,53 +881,104 @@ function pageBlocks(index: number): { blocks: Block[]; limit: number; footerTop:
 }
 
 /**
+ * The blocks a page can be rearranged by: questions, paragraphs and list items
+ * (runs of lines separated by more than normal line spacing). The footer is left out.
+ */
+function pageBlocks(index: number): { blocks: Block[]; limit: number; footerTop: number | null } {
+  return blocksOf(loadPage(index));
+}
+
+/** Padding to draw around each block: a little breathing room, never into its neighbours. */
+function blockPads(list: Block[]): Map<Block, [number, number]> {
+  const byTop = [...list].sort((a, b) => a.top - b.top);
+  const pads = new Map<Block, [number, number]>();
+  byTop.forEach((m, i) => {
+    const prev = byTop[i - 1], next = byTop[i + 1];
+    pads.set(m, [Math.min(4, prev ? (m.top - prev.bottom) / 2 : 4), Math.min(4, next ? (next.top - m.bottom) / 2 : 4)]);
+  });
+  return pads;
+}
+
+interface Piece extends Move { form: PageForm; pad: [number, number] }
+
+/**
+ * Lay pieces out on a page at their `to` positions (footer kept), and flow anything that runs
+ * past the bottom onto new pages after it, keeping the gaps the user chose.
+ */
+function layOut(d: PDFDocument, page: PDFPage, index: number, pieces: Piece[], footerForm: PageForm | null, forms: PageForm[]) {
+  const { H, footerTop, limit, topMargin } = pageFootprint(page);
+  const draw = (m: Piece, to: number) => m.form.slice(m.top - m.pad[0], m.bottom + m.pad[1], to - m.top);
+  const placed = [...pieces].sort((a, b) => a.to - b.to);
+  let ops = "";
+  let k = 0;
+  for (; k < placed.length; k++) {
+    const m = placed[k];
+    if (m.to + (m.bottom - m.top) > limit + 0.5) break;
+    ops += draw(m, Math.max(0, m.to));
+  }
+  if (footerTop !== null && footerForm) ops += footerForm.slice(footerTop, H + 5000, 0);
+  setPageContent(d, page, ops, forms);
+
+  const pages: string[] = [];
+  let cur = "", y = topMargin, prevEnd: number | null = null;
+  for (const m of placed.slice(k)) {
+    const h = m.bottom - m.top;
+    const wantGap = prevEnd === null ? 0 : Math.max(4, m.to - prevEnd);
+    let top = prevEnd === null ? topMargin : y + wantGap;
+    if (cur && top + h > limit) { pages.push(cur); cur = ""; top = topMargin; }
+    cur += draw(m, top);
+    y = top + h;
+    prevEnd = m.to + h;
+  }
+  if (cur) pages.push(cur);
+  addPagesAfter(d, page, index, pages, forms);
+  return pages.length;
+}
+
+/**
  * Redraw a page with its blocks at new heights (`to` = new top). Blocks are drawn in order of
  * their new position; any that run past the bottom continue on new pages after this one.
  */
-function arrangeBlocks(index: number, moves: { top: number; bottom: number; to: number }[]) {
+function arrangeBlocks(index: number, moves: Move[]) {
   return op("Arrange", undefined, (d) => {
     const page = d.loadPage(index);
-    const { H, footerTop, limit, topMargin } = pageFootprint(page);
+    pageFootprint(page); // checks the page can be rearranged
     const f = pageAsForm(d, page);
+    const pads = blockPads(moves);
+    const newPages = layOut(d, page, index, moves.map((m) => ({ ...m, form: f, pad: pads.get(m)! })), f, [f]);
+    return { newPages };
+  });
+}
 
-    // Clip each block with a little padding, but never into its original neighbours.
-    const byOrig = [...moves].sort((a, b) => a.top - b.top);
-    const pad = new Map<typeof moves[number], [number, number]>();
-    byOrig.forEach((m, i) => {
-      const prev = byOrig[i - 1], next = byOrig[i + 1];
-      pad.set(m, [Math.min(4, prev ? (m.top - prev.bottom) / 2 : 4), Math.min(4, next ? (next.top - m.bottom) / 2 : 4)]);
-    });
-    const draw = (m: typeof moves[number], to: number) => {
-      const [a, b] = pad.get(m)!;
-      return f.slice(m.top - a, m.bottom + b, to - m.top);
-    };
+/**
+ * Move one block from page `src` to page `dst`. The source page closes up around the gap it
+ * leaves; on the destination its own blocks go to `dstMoves` and the incoming block to `to`.
+ */
+function moveBlock(src: number, block: Block, dst: number, dstMoves: Move[], to: number) {
+  return op("Move to page", undefined, (d) => {
+    if (src === dst) throw new Error("Use arrangeBlocks for moves within a page.");
+    const sp = d.loadPage(src), dp = d.loadPage(dst);
+    const sInfo = blocksOf(sp);
+    pageFootprint(dp);
+    const sForm = pageAsForm(d, sp, "PgSpA");
+    const dForm = pageAsForm(d, dp, "PgSpB");
 
-    const placed = [...moves].sort((a, b) => a.to - b.to);
-    let ops = "";
-    let k = 0;
-    for (; k < placed.length; k++) {
-      const m = placed[k];
-      if (m.to + (m.bottom - m.top) > limit + 0.5) break;
-      ops += draw(m, Math.max(0, m.to));
-    }
-    if (footerTop !== null) ops += f.slice(footerTop, H + 5000, 0);
-    f.setContent(ops);
+    // Find the block on the source page so its padding respects its neighbours there.
+    const match = sInfo.blocks.find((b) => Math.abs(b.top - block.top) < 1 && Math.abs(b.bottom - block.bottom) < 1) ?? block;
+    const sPad = blockPads(sInfo.blocks.includes(match) ? sInfo.blocks : [match]).get(match) ?? [3, 3];
 
-    // Anything that no longer fits flows onto new pages, keeping the gaps the user chose.
-    const pages: string[] = [];
-    let cur = "", y = topMargin, prevEnd: number | null = null;
-    for (const m of placed.slice(k)) {
-      const h = m.bottom - m.top;
-      const wantGap = prevEnd === null ? 0 : Math.max(4, m.to - prevEnd);
-      let top = prevEnd === null ? topMargin : y + wantGap;
-      if (cur && top + h > limit) { pages.push(cur); cur = ""; top = topMargin; }
-      cur += draw(m, top);
-      y = top + h;
-      prevEnd = m.to + h;
-    }
-    if (cur) pages.push(cur);
-    f.addPagesAfter(index, pages);
-    return { newPages: pages.length };
+    // Source: everything except the moved block stays exactly where it was.
+    const { H: sH } = pageFootprint(sp);
+    setPageContent(d, sp, sForm.slice(-5000, match.top - sPad[0], 0) + sForm.slice(match.bottom + sPad[1], sH + 5000, 0), [sForm]);
+
+    // Destination: its blocks where the user left them, plus the incoming block.
+    const dPads = blockPads(dstMoves);
+    const pieces: Piece[] = [
+      ...dstMoves.map((m) => ({ ...m, form: dForm, pad: dPads.get(m)! })),
+      { top: match.top, bottom: match.bottom, to, form: sForm, pad: sPad },
+    ];
+    const newPages = layOut(d, dp, dst, pieces, dForm, [dForm, sForm]);
+    return { newPages };
   });
 }
 
@@ -1222,7 +1286,7 @@ const api = {
   addAnnot, listAnnots, deleteAnnot, listWidgets, setWidget, rotatePages, deletePages, reorder,
   insertBlank, duplicatePage, mergeIn, extract, search, watermark, pageNumbers, addOcrLayer,
   getMetadata, setMetadata, save, exportImages, exportText, exportHtml, exportSvg, docxModel,
-  anyToPdf, undo, redo, rename, spaceCuts, insertSpace, pageBlocks, arrangeBlocks,
+  anyToPdf, undo, redo, rename, spaceCuts, insertSpace, pageBlocks, arrangeBlocks, moveBlock,
 };
 export type WorkerApi = typeof api;
 
