@@ -2,7 +2,7 @@ import type { FontChoice, RGB } from "./pdf/types";
 
 export type Tool =
   | "select" | "editText" | "addText" | "highlight" | "underline" | "strikeout" | "ink" | "rect" | "ellipse"
-  | "line" | "arrow" | "note" | "image" | "signature" | "whiteout" | "redact" | "forms" | "space";
+  | "line" | "arrow" | "note" | "image" | "signature" | "whiteout" | "redact" | "forms" | "space" | "arrange";
 
 export interface ToolOptions {
   color: string;

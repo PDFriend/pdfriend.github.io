@@ -2,7 +2,7 @@ import {
   ArrowRight, Circle, Download, Eraser, FolderOpen, Highlighter, Image as ImageIcon, LayoutGrid,
   Minus, MousePointer2, MoveUpRight, PenLine, PenTool, Plus, Printer, Redo2, Search, ShieldOff, Signature,
   Square, SquarePen, StickyNote, Strikethrough, TextCursorInput, Type, Underline, Undo2, X, type LucideIcon,
-  Moon, Sun, BetweenHorizontalStart,
+  Moon, Sun, BetweenHorizontalStart, MoveVertical,
 } from "lucide-react";
 import "@fontsource-variable/fraunces/soft.css";
 import "@fontsource-variable/fraunces/soft-italic.css";
@@ -42,6 +42,7 @@ const TOOLBAR: ({ id: Tool; label: string; icon: LucideIcon; key?: string } | "s
   { id: "signature", label: "Sign", icon: Signature, key: "g" },
   { id: "forms", label: "Fill form fields", icon: TextCursorInput, key: "f" },
   { id: "space", label: "Add answer space", icon: BetweenHorizontalStart, key: "b" },
+  { id: "arrange", label: "Move questions and paragraphs", icon: MoveVertical, key: "m" },
   "sep",
   { id: "whiteout", label: "Whiteout (cover area)", icon: Eraser, key: "w" },
   { id: "redact", label: "Redact (permanently remove content)", icon: ShieldOff, key: "x" },
@@ -61,6 +62,7 @@ const HINTS: Partial<Record<Tool, string>> = {
   whiteout: "Drag a box to cover content with white.",
   redact: "Drag a box. Everything under it is permanently removed: text, images and graphics.",
   select: "Click an annotation to select it, then delete it.",
+  arrange: "Drag a question or paragraph up or down. Others only move if they'd overlap; drop it above another to reorder. Arrow keys nudge.",
   space: "Hover between questions and click to open up blank space (hold Shift to pick any line). Anything that no longer fits moves onto a new page.",
 };
 
@@ -372,13 +374,9 @@ export default function App() {
               {tool === "space" && (
                 <div className="opts">
                   <label>Space
-                    <select value={opts.space} onChange={(e) => setOpts({ ...opts, space: +e.target.value })}>
-                      <option value={72}>1 inch</option>
-                      <option value={144}>2 inches</option>
-                      <option value={216}>3 inches</option>
-                      <option value={360}>Half a page</option>
-                      <option value={648}>Most of a page</option>
-                    </select>
+                    <input type="number" min={0.25} max={9} step={0.25} value={opts.space / 72}
+                      onChange={(e) => setOpts({ ...opts, space: Math.min(9, Math.max(0.25, +e.target.value || 0.25)) * 72 })} />
+                    inches
                   </label>
                 </div>
               )}

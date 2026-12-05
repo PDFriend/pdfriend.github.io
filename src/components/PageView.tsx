@@ -4,6 +4,7 @@ import { track } from "../lib/analytics";
 import { pdf } from "../pdf/client";
 import type { AnnotInfo, PageInfo, Point, Rect, TextLine, TextStyle, WidgetInfo } from "../pdf/types";
 import { DRAG_TOOLS, hexToRgb, type Tool, type ToolOptions } from "../tools";
+import { BlockArranger } from "./BlockArranger";
 import { TextEditor } from "./TextEditor";
 
 export interface PendingImage {
@@ -230,6 +231,10 @@ export const PageView = memo(function PageView(p: Props) {
         onPointerLeave={() => setSpaceAt(null)}
       >
         <canvas ref={canvasRef} style={{ width: "100%", height: "100%" }} />
+
+        {tool === "arrange" && visible && (
+          <BlockArranger index={index} scale={s} version={version} canvas={canvasRef} run={p.run} />
+        )}
 
         {tool === "space" && spaceAt !== null && (
           <div className="space-guide" style={{ top: spaceAt * s, height: Math.min(p.opts.space, page.height - spaceAt) * s }}>
