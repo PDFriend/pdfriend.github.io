@@ -18,7 +18,6 @@ interface Props {
   index: number;
   page: PageInfo;
   scale: number;
-  version: number;
   tool: Tool;
   opts: ToolOptions;
   hits: Rect[];
@@ -43,7 +42,8 @@ function norm(a: Point, b: Point): Rect {
 }
 
 export const PageView = memo(function PageView(p: Props) {
-  const { index, page, scale, version, tool } = p;
+  const { index, page, scale, tool } = p;
+  const rev = page.rev; // only redraw when this page itself changed
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [visible, setVisible] = useState(false);
@@ -84,12 +84,13 @@ export const PageView = memo(function PageView(p: Props) {
         c.width = r.width;
         c.height = r.height;
         c.getContext("2d")!.putImageData(new ImageData(r.pixels as ImageDataArray, r.width, r.height), 0, 0);
+        window.dispatchEvent(new CustomEvent("pdfriend:rendered", { detail: { index, rev } }));
       } catch {
         /* page may have been deleted meanwhile */
       }
     }, 40);
     return () => { cancelled = true; clearTimeout(t); };
-  }, [visible, index, scale, version]);
+  }, [visible, index, scale, rev]);
 
   // Load whatever the current tool needs to show on top of the page.
   useEffect(() => {
@@ -100,9 +101,9 @@ export const PageView = memo(function PageView(p: Props) {
     if (tool === "forms") pdf.listWidgets(index).then((w) => !cancelled && setWidgets(w)).catch(() => {});
     if (tool === "space") pdf.spaceCuts(index).then((c) => !cancelled && setCuts(c)).catch(() => {});
     return () => { cancelled = true; };
-  }, [visible, index, version, tool]);
+  }, [visible, index, rev, tool]);
 
-  useEffect(() => { setEditing(null); setSelAnnot(null); }, [tool, version]);
+  useEffect(() => { setEditing(null); setSelAnnot(null); }, [tool, rev]);
 
   const toPt = useCallback((e: React.PointerEvent | PointerEvent): Point => {
     const r = wrapRef.current!.getBoundingClientRect();
@@ -233,7 +234,7 @@ export const PageView = memo(function PageView(p: Props) {
         <canvas ref={canvasRef} style={{ width: "100%", height: "100%" }} />
 
         {tool === "arrange" && visible && (
-          <BlockArranger index={index} scale={s} version={version} canvas={canvasRef} run={p.run} />
+          <BlockArranger index={index} scale={s} rev={rev} canvas={canvasRef} run={p.run} />
         )}
 
         {tool === "space" && spaceAt !== null && (

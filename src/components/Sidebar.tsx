@@ -87,7 +87,7 @@ export function Sidebar(p: Props) {
                 }}
                 onClick={(e) => click(i, e)}
               >
-                <Thumb index={i} version={p.doc.version} w={pg.width} h={pg.height} />
+                <Thumb index={i} rev={pg.rev} w={pg.width} h={pg.height} />
                 <span>{i + 1}</span>
               </div>
             ))}
@@ -129,7 +129,7 @@ function OutlineList({ items, goTo }: { items: OutlineNode[]; goTo: (p: number) 
   );
 }
 
-const Thumb = memo(function Thumb({ index, version, w, h }: { index: number; version: number; w: number; h: number }) {
+const Thumb = memo(function Thumb({ index, rev, w, h }: { index: number; rev: string; w: number; h: number }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [visible, setVisible] = useState(false);
   useEffect(() => {
@@ -151,7 +151,7 @@ const Thumb = memo(function Thumb({ index, version, w, h }: { index: number; ver
       }).catch(() => {});
     }, 120);
     return () => { cancelled = true; clearTimeout(t); };
-  }, [visible, index, version, w, h]);
+  }, [visible, index, rev, w, h]);
   const max = 130;
   const sc = max / Math.max(w, h);
   return <canvas ref={ref} style={{ width: w * sc, height: h * sc }} />;

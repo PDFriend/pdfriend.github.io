@@ -15,6 +15,7 @@ export interface TextStyle {
 export interface PageInfo {
   width: number;
   height: number;
+  rev: string; // changes whenever the page needs redrawing
 }
 
 export interface DocInfo {

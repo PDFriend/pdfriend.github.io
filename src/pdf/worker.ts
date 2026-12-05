@@ -25,6 +25,9 @@ let docName = "document.pdf";
 let encrypted = false;
 let openPassword = "";
 let version = 0;
+// Per-page change tracking, so the editor only redraws pages that actually changed.
+let epoch = 0;
+const pageBumps = new Map<number, number>();
 const lineCache = new Map<number, CachedLine[]>();
 const fontRefCache = new Map<string, PDFObject>();
 
@@ -53,6 +56,8 @@ function snapshot(): Uint8Array {
 function load(bytes: Uint8Array) {
   doc = new mupdf.PDFDocument(bytes);
   fontRefCache.clear();
+  epoch++;
+  pageBumps.clear();
   changed();
 }
 
@@ -70,6 +75,10 @@ function op<T>(_name: string, page: number | undefined, fn: (d: PDFDocument) => 
     undoStack.push(before);
     redoStack.length = 0;
     trimHistory();
+    if (page !== undefined) {
+      const key = d.findPage(page).asIndirect();
+      pageBumps.set(key, (pageBumps.get(key) ?? 0) + 1);
+    }
     changed(page);
     return r;
   } catch (e) {
@@ -163,13 +172,22 @@ function safeResolve(uri: string) {
   }
 }
 
+/** A stamp that changes whenever what page i shows changes (content, annotations, rotation). */
+function pageRev(d: PDFDocument, i: number) {
+  const pobj = d.findPage(i);
+  const key = pobj.asIndirect();
+  const r = pobj.resolve();
+  return [epoch, key, pageBumps.get(key) ?? 0, r.get("Contents").toString(), r.get("Annots").toString().length,
+    r.getInheritable("Rotate").toString(), r.getInheritable("MediaBox").toString()].join("|");
+}
+
 function info(): DocInfo {
   const d = requireDoc();
   const n = d.countPages();
   const pages = [];
   for (let i = 0; i < n; i++) {
     const b = d.loadPage(i).getBounds();
-    pages.push({ width: b[2] - b[0], height: b[3] - b[1] });
+    pages.push({ width: b[2] - b[0], height: b[3] - b[1], rev: pageRev(d, i) });
   }
   return {
     name: docName, pages, outline: outline(), canUndo: undoStack.length > 0, canRedo: redoStack.length > 0,
@@ -750,76 +768,128 @@ function pageFootprint(page: PDFPage) {
   const b = page.getBounds();
   const H = b[3];
   const els = pageElements(page);
-  // A page number or footer near the bottom stays where it is.
+  // A page number or footer stays where it is: a small strip at the very bottom, clearly
+  // separated from the text above. Body text that has been pushed low doesn't count.
   const footerZone = b[1] + (H - b[1]) * 0.9;
-  const footer = els.filter((e) => e[1] >= footerZone);
-  const body = els.filter((e) => e[1] < footerZone);
-  const footerTop = footer.length && body.every((e) => e[3] < Math.min(...footer.map((f) => f[1])) - 2)
-    ? Math.min(...footer.map((f) => f[1])) - 2 : null;
+  const bands = contentBands(els);
+  let i = bands.length - 1;
+  while (i >= 0 && bands[i][0] >= footerZone) i--;
+  let footerTop: number | null = null;
+  if (i < bands.length - 1) {
+    const fTop = bands[i + 1][0];
+    const gapAbove = i >= 0 ? fTop - bands[i][1] : Infinity;
+    if (gapAbove >= 12 && bands[bands.length - 1][1] - fTop <= 40) footerTop = fTop - 2;
+  }
+  const body = footerTop === null ? els : els.filter((e) => e[1] < footerTop!);
   const contentBottom = Math.max(b[1], ...body.map((e) => e[3]));
   const limit = Math.min((footerTop ?? H) - 6, Math.max(contentBottom, H - 54));
   const topMargin = Math.min(108, Math.max(36, Math.min(...body.map((e) => e[1]), 72) - b[1])) + b[1];
   return { b, H, body, footerTop, limit, topMargin };
 }
 
-interface PageForm {
-  name: string;
-  form: PDFObject;
-  /** Draw the original page between y0 and y1 (page space, y down), moved down by dy. */
-  slice: (y0: number, y1: number, dy: number) => string;
+/**
+ * Rearranged pages are stored as a flat list of "pieces": a horizontal slice of some original
+ * content (a form XObject), shifted vertically. Moving things again just edits this list, so
+ * drawing cost stays proportional to the number of pieces instead of growing with every
+ * operation (nesting pages inside pages made each move several times slower than the last).
+ */
+interface Piece {
+  form: PDFObject; // form XObject holding the original content
+  ctm: Matrix; // maps that content's PDF space to its page space (y down)
+  y0: number; // slice of the original, in its page space
+  y1: number;
+  dy: number; // how far the slice is moved down
 }
 
-/**
- * Turn a page's content into a form XObject that can be drawn in horizontal slices,
- * shifted vertically, on this or another page. Text stays real; nothing is rasterised.
- */
-function pageAsForm(d: PDFDocument, page: PDFPage, name = "PgSp"): PageForm {
-  const pobj = page.getObject();
-  const b = page.getBounds();
-  const contents = pobj.get("Contents");
+const FAR = 100000;
+
+function contentRefs(pobj: PDFObject): PDFObject[] {
+  const c = pobj.get("Contents");
+  const out: PDFObject[] = [];
+  if (c.isArray()) c.forEach((v) => out.push(v));
+  else if (!c.isNull()) out.push(c);
+  return out;
+}
+
+/** Bundle some content streams of a page into a form XObject. */
+function makeForm(d: PDFDocument, pobj: PDFObject, streams: PDFObject[]): PDFObject | null {
   const parts: Uint8Array[] = [];
   // Streams must be read through their reference; resolving first drops the stream data.
-  const read = (o: PDFObject) => { if (o.isStream()) parts.push(o.readStream().asUint8Array().slice()); };
-  if (contents.isArray()) contents.forEach((c) => read(c)); else if (!contents.isNull()) read(contents);
+  for (const o of streams) if (o.isStream()) parts.push(o.readStream().asUint8Array().slice());
   const enc = new TextEncoder();
+  const dec = new TextDecoder("latin1");
+  const blank = (p: Uint8Array) => p.length < 64 && /^[\sqQ]*$/.test(dec.decode(p));
+  if (parts.every(blank)) return null; // nothing drawn (only our own q/Q wrappers)
   const chunks = [enc.encode("q\n"), ...parts.flatMap((p) => [p, enc.encode("\n")]), enc.encode("Q\n")];
   const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
   chunks.reduce((o, c) => (bytes.set(c, o), o + c.length), 0);
-  const form = d.addStream(bytes, {
+  return d.addStream(bytes, {
     Type: "XObject", Subtype: "Form", BBox: pobj.getInheritable("MediaBox"), Resources: pobj.getInheritable("Resources"),
   });
-  const inv = fzToPdf(page);
-  const slice = (y0: number, y1: number, dy: number) => {
-    if (y1 <= y0) return "";
-    const r = mupdf.Rect.transform([b[0] - 2000, y0 + dy, b[2] + 2000, y1 + dy], inv);
-    const v = applyVec(inv, [0, dy]);
-    return `q ${num(r[0])} ${num(r[1])} ${num(r[2] - r[0])} ${num(r[3] - r[1])} re W n 1 0 0 1 ${num(v[0])} ${num(v[1])} cm /${name} Do Q\n`;
-  };
-  return { name, form, slice };
 }
 
-function formResources(d: PDFDocument, forms: PageForm[]) {
-  return d.addObject({ XObject: Object.fromEntries(forms.map((f) => [f.name, f.form])) });
-}
-
-/** Replace a page's content with drawing commands that use the given forms. */
-function setPageContent(d: PDFDocument, page: PDFPage, ops: string, forms: PageForm[]) {
+/** What a page currently shows, as pieces. Content we didn't lay out becomes one full piece. */
+function pagePieces(d: PDFDocument, page: PDFPage): Piece[] {
   const pobj = page.getObject();
-  pobj.put("Contents", d.addStream(ops, {}));
-  pobj.put("Resources", formResources(d, forms));
+  const refs = contentRefs(pobj);
+  const meta = pobj.get("PDFriendPieces");
+  const mine = pobj.get("PDFriendContent");
+  let pieces: Piece[] = [];
+  let others = refs;
+  if (meta.isArray() && mine.isIndirect()) {
+    const n = mine.asIndirect();
+    const isMine = (r: PDFObject) => r.isIndirect() && r.asIndirect() === n;
+    if (refs.some(isMine)) {
+      meta.forEach((e) => {
+        const v = (i: number) => e.get(i).asNumber();
+        pieces.push({ form: e.get(0), ctm: [v(1), v(2), v(3), v(4), v(5), v(6)], y0: v(7), y1: v(8), dy: v(9) });
+      });
+      others = refs.filter((r) => !isMine(r));
+    }
+  }
+  const extra = others.length ? makeForm(d, pobj, others) : null;
+  if (extra) pieces = [...pieces, { form: extra, ctm: page.getTransform(), y0: -FAR, y1: FAR, dy: 0 }];
+  return pieces;
 }
 
-/** Insert new pages (same size as `like`) after `index`. */
-function addPagesAfter(d: PDFDocument, like: PDFPage, index: number, pageOps: string[], forms: PageForm[]) {
-  const pobj = like.getObject();
-  const mediabox = pobj.getInheritable("MediaBox");
-  const mb = [0, 1, 2, 3].map((i) => mediabox.get(i).asNumber()) as Rect;
-  const crop = pobj.getInheritable("CropBox");
-  pageOps.forEach((ops, k) => {
-    const np = d.addPage(mb, 0, formResources(d, forms), ops);
-    if (!crop.isNull()) np.put("CropBox", crop);
-    d.insertPage(index + 1 + k, np);
-  });
+/** The part of `pieces` showing between page heights a and b, moved down by dy. */
+function slicePieces(pieces: Piece[], a: number, b: number, dy: number): Piece[] {
+  const out: Piece[] = [];
+  if (b <= a) return out;
+  for (const p of pieces) {
+    const lo = Math.max(a, p.y0 + p.dy), hi = Math.min(b, p.y1 + p.dy);
+    if (hi > lo) out.push({ form: p.form, ctm: p.ctm, y0: lo - p.dy, y1: hi - p.dy, dy: p.dy + dy });
+  }
+  return out;
+}
+
+/** Replace a page's content with the given pieces (and remember them for next time). */
+function writePieces(d: PDFDocument, page: PDFPage, pieces: Piece[]) {
+  const pobj = page.getObject();
+  const b = page.getBounds();
+  const inv = fzToPdf(page);
+  const names = new Map<number, string>();
+  const xobj: Record<string, PDFObject> = {};
+  const meta = d.newArray();
+  let ops = "";
+  for (const p of pieces) {
+    const key = p.form.asIndirect();
+    let name = names.get(key);
+    if (!name) { name = `F${names.size}`; names.set(key, name); xobj[name] = p.form; }
+    const lo = Math.max(p.y0 + p.dy, -FAR), hi = Math.min(p.y1 + p.dy, FAR);
+    const r = mupdf.Rect.transform([b[0] - 2000, lo, b[2] + 2000, hi], inv);
+    const m = mupdf.Matrix.concat(mupdf.Matrix.concat(p.ctm, mupdf.Matrix.translate(0, p.dy)), inv);
+    ops += `q ${num(r[0])} ${num(r[1])} ${num(r[2] - r[0])} ${num(r[3] - r[1])} re W n ${m.map(num).join(" ")} cm /${name} Do Q\n`;
+    const e = d.newArray();
+    e.push(p.form);
+    [...p.ctm, p.y0, p.y1, p.dy].forEach((v) => e.push(num(v)));
+    meta.push(e);
+  }
+  const stream = d.addStream(ops, {});
+  pobj.put("Contents", stream);
+  pobj.put("Resources", d.addObject({ XObject: xobj }));
+  pobj.put("PDFriendPieces", meta);
+  pobj.put("PDFriendContent", stream);
 }
 
 /**
@@ -829,7 +899,7 @@ function addPagesAfter(d: PDFDocument, like: PDFPage, index: number, pageOps: st
 function insertSpace(index: number, cut: number, gap: number) {
   return op("Add space", undefined, (d) => {
     const page = d.loadPage(index);
-    const { H, body, footerTop, limit, topMargin } = pageFootprint(page);
+    const { H, body, footerTop, limit } = pageFootprint(page);
 
     // Never cut through a line: move the cut up above anything that straddles it.
     let y = cut;
@@ -852,12 +922,17 @@ function insertSpace(index: number, cut: number, gap: number) {
     }
     const spills = Number.isFinite(split);
 
-    const f = pageAsForm(d, page);
-    let ops = f.slice(-5000, y, 0); // everything above the cut stays put
-    ops += f.slice(y, spills ? split : (footerTop ?? H + 5000), gap); // the part below moves down
-    if (footerTop !== null) ops += f.slice(footerTop, H + 5000, 0); // footer stays at the bottom
-    setPageContent(d, page, ops, [f]);
-    if (spills) addPagesAfter(d, page, index, [f.slice(split, footerTop ?? H + 5000, topMargin - split)], [f]);
+    const src = pagePieces(d, page);
+    const end = footerTop ?? H + FAR;
+    writePieces(d, page, [
+      ...slicePieces(src, -FAR, y, 0), // everything above the cut stays put
+      ...slicePieces(src, y, spills ? split : end, gap), // the part below moves down
+      ...(footerTop !== null ? slicePieces(src, footerTop, FAR, 0) : []), // footer stays at the bottom
+    ]);
+    if (spills) {
+      const spillBottom = Math.max(split + 1, ...body.filter((e) => e[1] >= split - 0.5).map((e) => e[3]));
+      flowOn(d, page, index, [{ top: split, bottom: Math.min(spillBottom, end), to: split + gap, src, pad: [1, 3] }], 0);
+    }
     return { newPage: spills };
   });
 }
@@ -899,40 +974,84 @@ function blockPads(list: Block[]): Map<Block, [number, number]> {
   return pads;
 }
 
-interface Piece extends Move { form: PageForm; pad: [number, number] }
+interface Item extends Move { src: Piece[]; pad: [number, number] }
+
+/** Push items down where they'd overlap, keeping original spacing between neighbours. */
+function pushDown(items: Item[], incoming: Set<Item>): Item[] {
+  const sorted = [...items].sort((a, b) => a.to - b.to || (incoming.has(a) ? -1 : incoming.has(b) ? 1 : a.top - b.top));
+  let prev: Item | null = null;
+  for (const m of sorted) {
+    if (prev) {
+      const sameSource = prev.src === m.src && !incoming.has(prev) && !incoming.has(m) && prev.bottom <= m.top;
+      const gap = sameSource ? Math.max(4, m.top - prev.bottom) : 10;
+      m.to = Math.max(m.to, prev.to + (prev.bottom - prev.top) + gap);
+    }
+    prev = m;
+  }
+  return sorted;
+}
+
+function canArrange(page: PDFPage) {
+  try { pageFootprint(page); return true; } catch { return false; }
+}
 
 /**
- * Lay pieces out on a page at their `to` positions (footer kept), and flow anything that runs
- * past the bottom onto new pages after it, keeping the gaps the user chose.
+ * Lay items out on a page at their `to` positions (footer kept). Anything that runs past the
+ * bottom flows onto the top of the next page, pushing that page's content down (like a word
+ * processor); only when there is no next page is a new one added.
  */
-function layOut(d: PDFDocument, page: PDFPage, index: number, pieces: Piece[], footerForm: PageForm | null, forms: PageForm[]) {
-  const { H, footerTop, limit, topMargin } = pageFootprint(page);
-  const draw = (m: Piece, to: number) => m.form.slice(m.top - m.pad[0], m.bottom + m.pad[1], to - m.top);
-  const placed = [...pieces].sort((a, b) => a.to - b.to);
-  let ops = "";
+function layOut(d: PDFDocument, page: PDFPage, index: number, items: Item[], footerSrc: Piece[] | null, depth = 0): number {
+  const { footerTop, limit } = pageFootprint(page);
+  const draw = (m: Item, to: number) => slicePieces(m.src, m.top - m.pad[0], m.bottom + m.pad[1], to - m.top);
+  const placed = [...items].sort((a, b) => a.to - b.to);
+  const here: Piece[] = [];
   let k = 0;
   for (; k < placed.length; k++) {
     const m = placed[k];
     if (m.to + (m.bottom - m.top) > limit + 0.5) break;
-    ops += draw(m, Math.max(0, m.to));
+    here.push(...draw(m, Math.max(0, m.to)));
   }
-  if (footerTop !== null && footerForm) ops += footerForm.slice(footerTop, H + 5000, 0);
-  setPageContent(d, page, ops, forms);
+  if (footerTop !== null && footerSrc) here.push(...slicePieces(footerSrc, footerTop, FAR, 0));
+  writePieces(d, page, here);
+  return flowOn(d, page, index, placed.slice(k), depth);
+}
 
-  const pages: string[] = [];
-  let cur = "", y = topMargin, prevEnd: number | null = null;
-  for (const m of placed.slice(k)) {
+/** Continue overflowing items at the top of the following page (or new pages at the end). */
+function flowOn(d: PDFDocument, page: PDFPage, index: number, over: Item[], depth: number): number {
+  if (!over.length) return 0;
+  const nextIndex = index + 1;
+  const next = nextIndex < d.countPages() && depth < 200 ? d.loadPage(nextIndex) : null;
+  const nextFoot = next && canArrange(next) ? pageFootprint(next) : null;
+  const { topMargin } = nextFoot ?? pageFootprint(page);
+
+  // Keep the gaps between the overflowing items, starting at the next page's top margin.
+  const incoming: Item[] = [];
+  let y = topMargin, prevEnd: number | null = null;
+  for (const m of over) {
     const h = m.bottom - m.top;
-    const wantGap = prevEnd === null ? 0 : Math.max(4, m.to - prevEnd);
-    let top = prevEnd === null ? topMargin : y + wantGap;
-    if (cur && top + h > limit) { pages.push(cur); cur = ""; top = topMargin; }
-    cur += draw(m, top);
+    const top = prevEnd === null ? topMargin : y + Math.max(4, m.to - prevEnd);
+    incoming.push({ ...m, to: top });
     y = top + h;
     prevEnd = m.to + h;
   }
-  if (cur) pages.push(cur);
-  addPagesAfter(d, page, index, pages, forms);
-  return pages.length;
+
+  if (next && nextFoot) {
+    const nSrc = pagePieces(d, next);
+    const nBlocks = blocksOf(next).blocks;
+    const pads = blockPads(nBlocks);
+    const own: Item[] = nBlocks.map((b) => ({ ...b, to: b.top, src: nSrc, pad: pads.get(b)! }));
+    const all = pushDown([...incoming, ...own], new Set(incoming));
+    return layOut(d, next, nextIndex, all, nSrc, depth + 1);
+  }
+
+  // No following page to flow into: add one after this page.
+  const mediabox = page.getObject().getInheritable("MediaBox");
+  const mb = [0, 1, 2, 3].map((i) => mediabox.get(i).asNumber()) as Rect;
+  const np = d.addPage(mb, 0, {}, "");
+  const crop = page.getObject().getInheritable("CropBox");
+  if (!crop.isNull()) np.put("CropBox", crop);
+  d.insertPage(nextIndex, np);
+  return 1 + layOut(d, d.loadPage(nextIndex), nextIndex, incoming, null, depth + 1);
 }
 
 /**
@@ -943,16 +1062,16 @@ function arrangeBlocks(index: number, moves: Move[]) {
   return op("Arrange", undefined, (d) => {
     const page = d.loadPage(index);
     pageFootprint(page); // checks the page can be rearranged
-    const f = pageAsForm(d, page);
+    const src = pagePieces(d, page);
     const pads = blockPads(moves);
-    const newPages = layOut(d, page, index, moves.map((m) => ({ ...m, form: f, pad: pads.get(m)! })), f, [f]);
+    const newPages = layOut(d, page, index, moves.map((m) => ({ ...m, src, pad: pads.get(m)! })), src);
     return { newPages };
   });
 }
 
 /**
- * Move one block from page `src` to page `dst`. The source page closes up around the gap it
- * leaves; on the destination its own blocks go to `dstMoves` and the incoming block to `to`.
+ * Move one block from page `src` to page `dst`. The source page keeps everything else where it
+ * was; on the destination its own blocks go to `dstMoves` and the incoming block to `to`.
  */
 function moveBlock(src: number, block: Block, dst: number, dstMoves: Move[], to: number) {
   return op("Move to page", undefined, (d) => {
@@ -960,24 +1079,24 @@ function moveBlock(src: number, block: Block, dst: number, dstMoves: Move[], to:
     const sp = d.loadPage(src), dp = d.loadPage(dst);
     const sInfo = blocksOf(sp);
     pageFootprint(dp);
-    const sForm = pageAsForm(d, sp, "PgSpA");
-    const dForm = pageAsForm(d, dp, "PgSpB");
+    const sSrc = pagePieces(d, sp);
+    const dSrc = pagePieces(d, dp);
 
     // Find the block on the source page so its padding respects its neighbours there.
-    const match = sInfo.blocks.find((b) => Math.abs(b.top - block.top) < 1 && Math.abs(b.bottom - block.bottom) < 1) ?? block;
-    const sPad = blockPads(sInfo.blocks.includes(match) ? sInfo.blocks : [match]).get(match) ?? [3, 3];
+    const match = sInfo.blocks.find((b) => Math.abs(b.top - block.top) < 1.5 && Math.abs(b.bottom - block.bottom) < 1.5);
+    if (!match) throw new Error("That block changed while you were dragging it. Please try again.");
+    const sPad = blockPads(sInfo.blocks).get(match)!;
 
     // Source: everything except the moved block stays exactly where it was.
-    const { H: sH } = pageFootprint(sp);
-    setPageContent(d, sp, sForm.slice(-5000, match.top - sPad[0], 0) + sForm.slice(match.bottom + sPad[1], sH + 5000, 0), [sForm]);
+    writePieces(d, sp, [...slicePieces(sSrc, -FAR, match.top - sPad[0], 0), ...slicePieces(sSrc, match.bottom + sPad[1], FAR, 0)]);
 
     // Destination: its blocks where the user left them, plus the incoming block.
     const dPads = blockPads(dstMoves);
-    const pieces: Piece[] = [
-      ...dstMoves.map((m) => ({ ...m, form: dForm, pad: dPads.get(m)! })),
-      { top: match.top, bottom: match.bottom, to, form: sForm, pad: sPad },
+    const items: Item[] = [
+      ...dstMoves.map((m) => ({ ...m, src: dSrc, pad: dPads.get(m)! })),
+      { top: match.top, bottom: match.bottom, to, src: sSrc, pad: sPad },
     ];
-    const newPages = layOut(d, dp, dst, pieces, dForm, [dForm, sForm]);
+    const newPages = layOut(d, dp, dst, items, dSrc);
     return { newPages };
   });
 }

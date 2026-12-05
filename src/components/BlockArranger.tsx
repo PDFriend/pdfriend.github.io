@@ -1,5 +1,5 @@
 import { GripVertical } from "lucide-react";
-import { useEffect, useReducer, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { pdf } from "../pdf/client";
 
 interface Block { top: number; bottom: number }
@@ -14,9 +14,7 @@ const PAD = 3; // points of breathing room drawn around each block
  * keeping their original spacing to each other. Dropping above another block reorders them.
  */
 function resolve(blocks: Block[], incoming: Block, to: number, skip: number | null) {
-  const items = blocks
-    .map((b, k) => ({ ...b, to: b.top, k }))
-    .filter((b) => b.k !== skip);
+  const items = blocks.map((b, k) => ({ ...b, to: b.top, k })).filter((b) => b.k !== skip);
   const drag = { ...incoming, to, k: -1 };
   const order = [...items, drag].sort((a, b) => a.to - b.to || (a.k === -1 ? -1 : b.k === -1 ? 1 : a.k - b.k));
   let prev: (typeof order)[number] | null = null;
@@ -28,103 +26,123 @@ function resolve(blocks: Block[], incoming: Block, to: number, skip: number | nu
     }
     prev = p;
   }
-  return { own: blocks.map((b, k) => (k === skip ? null : { ...b, to: items.find((x) => x.k === k)!.to })), to: drag.to };
+  const byK = new Map(items.map((x) => [x.k, x.to]));
+  return { own: blocks.map((b, k) => (k === skip ? null : { ...b, to: byK.get(k)! })), to: drag.to };
 }
 
 // ---- drag state shared by every page, so a block can be carried from one page to another
 
-interface PageInfo { blocks: Block[]; limit: number; el: HTMLElement | null; snapshot: () => string[] }
-const pages = new Map<number, PageInfo>();
+interface PageReg { blocks: Block[]; limit: number; el: HTMLElement | null; canvas: HTMLCanvasElement | null }
+const pages = new Map<number, PageReg>();
 
 interface Drag {
   src: number;
   i: number;
   block: Block;
-  img: string;
   target: number;
   to: number; // new top of the dragged block on the target page
   own: (Placed | null)[]; // target page's own blocks after making room
+  committing: boolean; // dropped; waiting for the redrawn pages
 }
 let drag: Drag | null = null;
 const listeners = new Set<() => void>();
 const setDrag = (d: Drag | null) => { drag = d; listeners.forEach((l) => l()); };
+/** True while a block is being dragged (other shortcuts should stay out of the way). */
+export const isDraggingBlock = () => drag !== null;
 function useDrag() {
   const [, force] = useReducer((x: number) => x + 1, 0);
   useEffect(() => { listeners.add(force); return () => { listeners.delete(force); }; }, []);
   return drag;
 }
 
+/** Wait until the given pages have been redrawn (or give up after a while). */
+function waitForRender(indices: number[], timeout = 4000) {
+  return new Promise<void>((resolve) => {
+    const left = new Set(indices);
+    const done = () => { window.removeEventListener("pdfriend:rendered", on); clearTimeout(t); resolve(); };
+    const on = (e: Event) => {
+      left.delete((e as CustomEvent<{ index: number }>).detail.index);
+      if (!left.size) done();
+    };
+    const t = setTimeout(done, timeout);
+    window.addEventListener("pdfriend:rendered", on);
+  });
+}
+
 const inches = (pt: number) => `${(Math.round((pt / 72) * 20) / 20).toFixed(2).replace(/\.?0+$/, "")} in`;
+
+/** A block's picture, copied straight from a page's rendered canvas (no image encoding). */
+const BlockPic = memo(function BlockPic({ from, block, scale, className, top }: {
+  from: HTMLCanvasElement | null; block: Block; scale: number; className: string; top: number;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const h = (block.bottom - block.top + PAD * 2) * scale;
+  useLayoutEffect(() => {
+    const c = ref.current;
+    if (!c || !from || !from.clientWidth) return;
+    const ratio = from.width / from.clientWidth;
+    c.width = from.width;
+    c.height = Math.max(1, Math.round(h * ratio));
+    c.getContext("2d")!.drawImage(from, 0, Math.max(0, (block.top - PAD) * scale * ratio), from.width, c.height, 0, 0, c.width, c.height);
+  }, [from, block.top, block.bottom, scale, h]);
+  return <canvas ref={ref} className={className} style={{ top, height: h }} />;
+});
 
 interface Props {
   index: number;
   scale: number;
-  version: number;
+  rev: string;
   canvas: React.RefObject<HTMLCanvasElement | null>;
   run: (fn: () => Promise<unknown>, busy?: string) => Promise<boolean>;
 }
 
 /** Drag questions and paragraphs up and down a page, or onto the previous or next page. */
-export function BlockArranger({ index, scale, version, canvas, run }: Props) {
+export function BlockArranger({ index, scale, rev, canvas, run }: Props) {
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [limit, setLimit] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [imgs, setImgs] = useState<string[]>([]);
   const rootRef = useRef<HTMLDivElement>(null);
   const d = useDrag();
+  // Once this page has been redrawn after a drop, its preview overlay is no longer needed.
+  const [renderedFor, setRenderedFor] = useState<Drag | null>(null);
+  useEffect(() => {
+    if (!d?.committing) return;
+    const on = (e: Event) => { if ((e as CustomEvent<{ index: number }>).detail.index === index) setRenderedFor(d); };
+    window.addEventListener("pdfriend:rendered", on);
+    return () => window.removeEventListener("pdfriend:rendered", on);
+  }, [d, index]);
 
   useEffect(() => {
     let cancelled = false;
     pdf.pageBlocks(index)
-      .then((r) => { if (!cancelled) { setBlocks(r.blocks); setLimit(r.limit); setError(null); setImgs([]); } })
+      .then((r) => { if (!cancelled) { setBlocks(r.blocks); setLimit(r.limit); setError(null); } })
       .catch((e) => { if (!cancelled) { setBlocks([]); setError(e instanceof Error ? e.message : String(e)); } });
     return () => { cancelled = true; };
-  }, [index, version]);
-
-  // Picture of each block, cut from the rendered page, used as the drag preview.
-  const snapshot = () => {
-    const c = canvas.current;
-    if (!c || !c.clientWidth) return [];
-    const ratio = c.width / c.clientWidth;
-    return blocks.map((b) => {
-      const sy = Math.max(0, (b.top - PAD) * scale * ratio);
-      const sh = Math.max(1, (b.bottom - b.top + PAD * 2) * scale * ratio);
-      const out = document.createElement("canvas");
-      out.width = c.width;
-      out.height = Math.round(sh);
-      out.getContext("2d")!.drawImage(c, 0, sy, c.width, sh, 0, 0, c.width, sh);
-      return out.toDataURL();
-    });
-  };
+  }, [index, rev]);
 
   // Register this page so a drag that started elsewhere can land here.
   useEffect(() => {
     const el = rootRef.current;
-    pages.set(index, { blocks, limit, el, snapshot });
+    pages.set(index, { blocks, limit, el, canvas: canvas.current });
     return () => { if (pages.get(index)?.el === el) pages.delete(index); };
   });
 
-  // When a drag arrives here, take pictures of this page's blocks so they can be shown moving.
-  const involved = d && (d.target === index || d.src === index);
-  useEffect(() => {
-    if (involved && imgs.length === 0 && blocks.length) setImgs(snapshot());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [involved, blocks]);
-
   const startDrag = (e: React.PointerEvent, i: number) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || drag) return;
     e.stopPropagation();
     e.preventDefault();
-    const pics = imgs.length ? imgs : snapshot();
-    setImgs(pics);
     const block = blocks[i];
     const grab = (e.clientY - rootRef.current!.getBoundingClientRect().top) / scale - block.top;
     let lastX = e.clientX, lastY = e.clientY;
-    let current: Drag = { src: index, i, block, img: pics[i], target: index, to: block.top, own: blocks.map((b) => ({ ...b, to: b.top })) };
-    current.own[i] = null;
+    let current: Drag = {
+      src: index, i, block, target: index, to: block.top, committing: false,
+      own: blocks.map((b, k) => (k === i ? null : { ...b, to: b.top })),
+    };
     setDrag(current);
 
+    let queued = false;
     const update = () => {
+      queued = false;
       // Which page is under the pointer? Between pages, keep the last one.
       const hit = (document.elementFromPoint(lastX, lastY) as HTMLElement | null)?.closest("[data-page]") as HTMLElement | null;
       const t = hit ? Number(hit.dataset.page) : current.target;
@@ -135,6 +153,7 @@ export function BlockArranger({ index, scale, version, canvas, run }: Props) {
       current = { ...current, target: t, to: r.to, own: r.own };
       setDrag(current);
     };
+    const schedule = () => { if (!queued) { queued = true; requestAnimationFrame(update); } };
 
     // Scroll the document when dragging near the top or bottom edge.
     const scroller = rootRef.current!.closest(".scroller") as HTMLElement | null;
@@ -144,34 +163,42 @@ export function BlockArranger({ index, scale, version, canvas, run }: Props) {
         const r = scroller.getBoundingClientRect();
         const edge = 70;
         const v = lastY < r.top + edge ? -Math.ceil((r.top + edge - lastY) / 4) : lastY > r.bottom - edge ? Math.ceil((lastY - (r.bottom - edge)) / 4) : 0;
-        if (v) { scroller.scrollTop += v; update(); }
+        if (v) { scroller.scrollTop += v; schedule(); }
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
 
-    const move = (ev: PointerEvent) => { lastX = ev.clientX; lastY = ev.clientY; update(); };
-    const finish = (commit: boolean) => {
+    const move = (ev: PointerEvent) => { lastX = ev.clientX; lastY = ev.clientY; schedule(); };
+    const finish = async (commit: boolean) => {
       cancelAnimationFrame(raf);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      window.removeEventListener("keydown", key);
+      window.removeEventListener("keydown", key, true);
       const c = current;
+      const moved = c.target !== c.src || c.own.some((m) => m && Math.abs(m.to - m.top) > 0.5) || Math.abs(c.to - c.block.top) > 0.5;
+      if (!commit || !moved) return setDrag(null);
+      // Keep showing the result until the redrawn pages arrive, so nothing blinks out.
+      setDrag({ ...c, committing: true });
+      // Only pages that are on screen (mounted) will redraw; don't wait for the others.
+      const rendered = waitForRender([...new Set([c.src, c.target])].filter((p) => pages.has(p)), 2500);
+      const ok = c.target === c.src
+        ? await run(() => pdf.arrangeBlocks(c.src, c.own.map((m, k) => m ?? { ...blocks[k], to: c.to })), "Moving")
+        : await run(() => pdf.moveBlock(c.src, c.block, c.target, c.own.filter((m): m is Placed => m !== null), c.to), `Moving to page ${c.target + 1}`);
+      if (ok) await rendered;
       setDrag(null);
-      if (!commit) return;
-      if (c.target === c.src) {
-        const placed = c.own.map((m, k) => m ?? { ...blocks[k], to: c.to });
-        if (placed.some((m) => Math.abs(m.to - m.top) > 0.5)) run(() => pdf.arrangeBlocks(c.src, placed), "Moving");
-      } else {
-        const dstMoves = c.own.filter((m): m is Placed => m !== null);
-        run(() => pdf.moveBlock(c.src, c.block, c.target, dstMoves, c.to), "Moving to page " + (c.target + 1));
-      }
     };
-    const up = () => finish(true);
-    const key = (ev: KeyboardEvent) => { if (ev.key === "Escape") finish(false); };
+    const up = () => { finish(true); };
+    // Esc cancels the drag only (it shouldn't also switch tools), so catch it first.
+    const key = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      finish(false);
+    };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
-    window.addEventListener("keydown", key);
+    window.addEventListener("keydown", key, true);
   };
 
   // Arrow keys nudge a block by 1/4 inch (Shift: 1 inch) within its page.
@@ -180,8 +207,7 @@ export function BlockArranger({ index, scale, version, canvas, run }: Props) {
     e.preventDefault();
     const step = (e.shiftKey ? 72 : 18) * (e.key === "ArrowUp" ? -1 : 1);
     const r = resolve(blocks, blocks[i], Math.max(PAD, blocks[i].top + step), i);
-    const placed = r.own.map((m, k) => m ?? { ...blocks[k], to: r.to });
-    run(() => pdf.arrangeBlocks(index, placed), "Moving");
+    run(() => pdf.arrangeBlocks(index, r.own.map((m, k) => m ?? { ...blocks[k], to: r.to })), "Moving");
   };
 
   const y = (pt: number) => pt * scale;
@@ -189,10 +215,12 @@ export function BlockArranger({ index, scale, version, canvas, run }: Props) {
 
   const isTarget = d?.target === index;
   const isSource = d?.src === index;
+  const myCanvas = canvas.current;
+  const srcCanvas = d ? (d.src === index ? myCanvas : pages.get(d.src)?.canvas ?? null) : null;
 
   // Gap above the dragged block, measured to whatever now sits above it.
   let gapLabel: string | null = null;
-  if (d && isTarget) {
+  if (d && isTarget && !d.committing) {
     const above = d.own.filter((m): m is Placed => !!m && m.to < d.to).sort((a, b) => b.to - a.to)[0];
     const gap = above ? d.to - (above.to + above.bottom - above.top) : d.to;
     gapLabel = d.to + (d.block.bottom - d.block.top) > limit ? "moves to the next page"
@@ -209,26 +237,24 @@ export function BlockArranger({ index, scale, version, canvas, run }: Props) {
         </div>
       ))}
 
-      {d && (isTarget || isSource) && (
+      {d && (isTarget || isSource) && !(d.committing && renderedFor === d) && (
         <>
-          {isTarget && <div className="block-limit" style={{ top: y(limit) }}><span>page ends here</span></div>}
+          {isTarget && !d.committing && <div className="block-limit" style={{ top: y(limit) }}><span>page ends here</span></div>}
           {/* the dragged block leaves its old spot */}
           {isSource && (
             <div className="block-cover" style={{ top: y(d.block.top - PAD), height: y(d.block.bottom - d.block.top + PAD * 2) }} />
           )}
           {/* this page's blocks that had to move to make room */}
-          {isTarget && d.own.map((m, k) => m && m.to !== m.top && imgs[k] && (
+          {isTarget && d.own.map((m, k) => m && Math.abs(m.to - m.top) > 0.1 && (
             <div key={`c${k}`} className="block-cover" style={{ top: y(m.top - PAD), height: y(m.bottom - m.top + PAD * 2) }} />
           ))}
-          {isTarget && d.own.map((m, k) => m && m.to !== m.top && imgs[k] && (
-            <img key={`i${k}`} src={imgs[k]} alt="" draggable={false}
-              className={`block-img ${m.to + (m.bottom - m.top) > limit ? "overflow" : ""}`}
-              style={{ top: y(m.to - PAD), height: y(m.bottom - m.top + PAD * 2) }} />
+          {isTarget && d.own.map((m, k) => m && Math.abs(m.to - m.top) > 0.1 && (
+            <BlockPic key={`i${k}`} from={myCanvas} block={m} scale={scale} top={y(m.to - PAD)}
+              className={`block-img ${m.to + (m.bottom - m.top) > limit ? "overflow" : ""}`} />
           ))}
           {isTarget && (
-            <img src={d.img} alt="" draggable={false}
-              className={`block-img dragging ${d.to + (d.block.bottom - d.block.top) > limit ? "overflow" : ""}`}
-              style={{ top: y(d.to - PAD), height: y(d.block.bottom - d.block.top + PAD * 2) }} />
+            <BlockPic from={srcCanvas} block={d.block} scale={scale} top={y(d.to - PAD)}
+              className={`block-img ${d.committing ? "" : "dragging"} ${d.to + (d.block.bottom - d.block.top) > limit ? "overflow" : ""}`} />
           )}
           {gapLabel && <div className="block-gap" style={{ top: y(d.to) }}>{gapLabel}</div>}
         </>

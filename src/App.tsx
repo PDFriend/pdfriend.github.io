@@ -10,6 +10,7 @@ import "@fontsource-variable/nunito";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 import { PasswordPrompt, SaveDialog } from "./components/Modal";
+import { isDraggingBlock } from "./components/BlockArranger";
 import { EditDemo } from "./components/EditDemo";
 import { Toolbox } from "./components/Toolbox";
 import { PageView, type PendingImage } from "./components/PageView";
@@ -259,7 +260,7 @@ export default function App() {
       if (mod && (k === "=" || k === "+")) { e.preventDefault(); setZoom((z) => Math.min(4, z * 1.2)); return; }
       if (mod && k === "-") { e.preventDefault(); setZoom((z) => Math.max(0.25, z / 1.2)); return; }
       if (typing || mod || !doc || toolsOpen || sigOpen || saveOpen || renameOpen) return;
-      if (e.key === "Escape") { setTool("select"); return; }
+      if (e.key === "Escape") { if (!isDraggingBlock()) setTool("select"); return; }
       const t = TOOLBAR.find((b) => b !== "sep" && b.key === k);
       if (t && t !== "sep") chooseTool(t.id);
     };
@@ -389,7 +390,7 @@ export default function App() {
             </div>
             <div className="scroller" ref={scrollRef} onScroll={onScroll}>
               {doc.pages.map((pg, i) => (
-                <PageView key={i} index={i} page={pg} scale={scale} version={doc.version} tool={tool} opts={opts}
+                <PageView key={i} index={i} page={pg} scale={scale} tool={tool} opts={opts}
                   hits={hitsByPage.get(i) ?? []}
                   activeHit={activeFlat?.page === i ? flatHits.slice(0, activeHit).filter((h) => h.page === i).length : -1}
                   pendingImage={pending?.kind === tool ? pending : null} run={run}
