@@ -2,7 +2,7 @@ import {
   ArrowRight, Circle, Download, Eraser, FolderOpen, Highlighter, Image as ImageIcon, LayoutGrid,
   Minus, MousePointer2, MoveUpRight, PenLine, PenTool, Plus, Printer, Redo2, Search, ShieldOff, Signature,
   Square, SquarePen, StickyNote, Strikethrough, TextCursorInput, Type, Underline, Undo2, X, type LucideIcon,
-  Moon, Sun,
+  Moon, Sun, BetweenHorizontalStart,
 } from "lucide-react";
 import "@fontsource-variable/fraunces/soft.css";
 import "@fontsource-variable/fraunces/soft-italic.css";
@@ -41,6 +41,7 @@ const TOOLBAR: ({ id: Tool; label: string; icon: LucideIcon; key?: string } | "s
   { id: "image", label: "Insert image", icon: ImageIcon, key: "i" },
   { id: "signature", label: "Sign", icon: Signature, key: "g" },
   { id: "forms", label: "Fill form fields", icon: TextCursorInput, key: "f" },
+  { id: "space", label: "Add answer space", icon: BetweenHorizontalStart, key: "b" },
   "sep",
   { id: "whiteout", label: "Whiteout (cover area)", icon: Eraser, key: "w" },
   { id: "redact", label: "Redact (permanently remove content)", icon: ShieldOff, key: "x" },
@@ -60,6 +61,7 @@ const HINTS: Partial<Record<Tool, string>> = {
   whiteout: "Drag a box to cover content with white.",
   redact: "Drag a box. Everything under it is permanently removed: text, images and graphics.",
   select: "Click an annotation to select it, then delete it.",
+  space: "Hover between questions and click to open up blank space (hold Shift to pick any line). Anything that no longer fits moves onto a new page.",
 };
 
 const EMPTY_DOC: DocInfo = { name: "document.pdf", pages: [], outline: [], canUndo: false, canRedo: false, encrypted: false, version: 0 };
@@ -365,6 +367,19 @@ export default function App() {
                       <input type="number" min={4} max={200} value={opts.size} onChange={(e) => setOpts({ ...opts, size: +e.target.value || 12 })} title="Size" />
                     </>
                   )}
+                </div>
+              )}
+              {tool === "space" && (
+                <div className="opts">
+                  <label>Space
+                    <select value={opts.space} onChange={(e) => setOpts({ ...opts, space: +e.target.value })}>
+                      <option value={72}>1 inch</option>
+                      <option value={144}>2 inches</option>
+                      <option value={216}>3 inches</option>
+                      <option value={360}>Half a page</option>
+                      <option value={648}>Most of a page</option>
+                    </select>
+                  </label>
                 </div>
               )}
               {(tool === "image" || tool === "signature") && pending?.kind === tool && (

@@ -145,6 +145,13 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 .page.tool-addText { cursor: text; }
 .page.tool-ink, .page.tool-rect, .page.tool-ellipse, .page.tool-line, .page.tool-arrow, .page.tool-whiteout, .page.tool-redact, .page.tool-note, .page.tool-image, .page.tool-signature { cursor: crosshair; }
 .page.tool-highlight, .page.tool-underline, .page.tool-strikeout { cursor: text; }
+.page.tool-space { cursor: row-resize; }
+.space-guide {
+  position: absolute; left: 0; right: 0; pointer-events: none; z-index: 3;
+  border-top: 2px solid var(--accent);
+  background: repeating-linear-gradient(135deg, rgb(var(--accent-rgb) / 0.1) 0 8px, rgb(var(--accent-rgb) / 0.04) 8px 16px);
+}
+.space-guide span { position: absolute; left: 12px; top: -13px; background: var(--accent); color: var(--on-accent); font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
 
 .line-box { position: absolute; border-radius: 3px; cursor: text; outline: 1px dashed transparent; }
 .page.tool-editText .line-box { outline-color: rgb(var(--accent-rgb) / 0.3); }

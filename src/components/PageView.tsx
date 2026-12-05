@@ -32,6 +32,11 @@ type Editing =
   | { kind: "new"; at: Point }
   | { kind: "note"; at: Point };
 
+function spaceLabel(pt: number) {
+  const inches = pt / 72;
+  return Number.isInteger(inches) ? `${inches} in` : `${inches.toFixed(1)} in`;
+}
+
 function norm(a: Point, b: Point): Rect {
   return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
 }
@@ -54,6 +59,8 @@ export const PageView = memo(function PageView(p: Props) {
   const setInk = (v: Point[] | null) => { inkRef.current = v; setInkState(v); };
   const [editing, setEditing] = useState<Editing | null>(null);
   const [selAnnot, setSelAnnot] = useState<number | null>(null);
+  const [cuts, setCuts] = useState<{ y: number; major: boolean }[]>([]);
+  const [spaceAt, setSpaceAt] = useState<number | null>(null);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -90,6 +97,7 @@ export const PageView = memo(function PageView(p: Props) {
     if (tool === "editText") pdf.getTextLines(index).then((l) => !cancelled && setLines(l)).catch(() => {});
     if (tool === "select") pdf.listAnnots(index).then((a) => !cancelled && setAnnots(a)).catch(() => {});
     if (tool === "forms") pdf.listWidgets(index).then((w) => !cancelled && setWidgets(w)).catch(() => {});
+    if (tool === "space") pdf.spaceCuts(index).then((c) => !cancelled && setCuts(c)).catch(() => {});
     return () => { cancelled = true; };
   }, [visible, index, version, tool]);
 
@@ -120,13 +128,27 @@ export const PageView = memo(function PageView(p: Props) {
       setEditing({ kind: "note", at: pt });
     } else if (tool === "select") {
       setSelAnnot(null);
+    } else if (tool === "space") {
+      const y = nearestCut(pt[1], e.shiftKey);
+      setSpaceAt(null);
+      if (y !== null) p.run(() => pdf.insertSpace(index, y, p.opts.space), "Adding space");
     }
+  };
+
+  // Snap to the nearest gap between paragraphs/questions (any line gap while Shift is held),
+  // so space never splits a line of text.
+  const nearestCut = (y: number, anyLine: boolean) => {
+    const pool = anyLine ? cuts : cuts.filter((c) => c.major);
+    const list = pool.length ? pool : cuts;
+    if (!list.length) return null;
+    return list.reduce((best, c) => (Math.abs(c.y - y) < Math.abs(best.y - y) ? c : best), list[0]).y;
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
     const d = dragRef.current, k = inkRef.current;
     if (d) setDrag({ a: d.a, b: toPt(e) });
     else if (k) setInk([...k, toPt(e)]);
+    else if (tool === "space") setSpaceAt(nearestCut(toPt(e)[1], e.shiftKey));
   };
 
   const onPointerUp = () => {
@@ -205,8 +227,15 @@ export const PageView = memo(function PageView(p: Props) {
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
+        onPointerLeave={() => setSpaceAt(null)}
       >
         <canvas ref={canvasRef} style={{ width: "100%", height: "100%" }} />
+
+        {tool === "space" && spaceAt !== null && (
+          <div className="space-guide" style={{ top: spaceAt * s, height: Math.min(p.opts.space, page.height - spaceAt) * s }}>
+            <span>+ {spaceLabel(p.opts.space)} of space here</span>
+          </div>
+        )}
 
         {p.hits.map((r, i) => (
           <div key={i} className={`hit ${i === p.activeHit ? "active" : ""}`} style={box(r)} />

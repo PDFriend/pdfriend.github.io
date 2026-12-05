@@ -658,6 +658,166 @@ function extract(indices: number[]): Uint8Array {
   return out.saveToBuffer("garbage=deduplicate,compress").asUint8Array().slice();
 }
 
+// ---------------------------------------------------------------- answer space
+
+/**
+ * Bounding boxes (page space, y down) of everything drawn on a page: each text line,
+ * image and vector shape. Full-page backgrounds and frames are left out.
+ */
+function pageElements(page: PDFPage): Rect[] {
+  const b = page.getBounds();
+  const W = b[2] - b[0], H = b[3] - b[1];
+  const els: Rect[] = [];
+  page.toStructuredText("preserve-images").walk({
+    beginLine(bbox) { els.push(bbox as Rect); },
+    onImageBlock(bbox) { els.push(bbox as Rect); },
+  });
+  // Lines, rules and shapes don't show up in text extraction, so collect them with a device.
+  const stroke = new mupdf.StrokeState({ lineCap: "Butt", lineJoin: "Miter", lineWidth: 0, miterLimit: 10 });
+  const dev = new mupdf.Device({
+    fillPath(path, _eo, ctm) { els.push(path.getBounds(stroke, ctm) as Rect); },
+    strokePath(path, st, ctm) { els.push(path.getBounds(st, ctm) as Rect); },
+    fillImage(_img, ctm) { els.push(mupdf.Rect.transform([0, 0, 1, 1], ctm) as Rect); },
+    fillImageMask(_img, ctm) { els.push(mupdf.Rect.transform([0, 0, 1, 1], ctm) as Rect); },
+  });
+  try {
+    page.runPageContents(dev, mupdf.Matrix.identity);
+  } finally {
+    dev.close();
+  }
+  return els.filter((r) => {
+    const w = r[2] - r[0], h = r[3] - r[1];
+    if (!(w >= 0 && h >= 0) || !Number.isFinite(r[1]) || !Number.isFinite(r[3])) return false;
+    if (h > H * 0.75 || (w > W * 0.9 && h > H * 0.4)) return false; // backgrounds, page frames
+    return r[3] > b[1] && r[1] < b[3];
+  });
+}
+
+/** Merge element boxes into vertical bands of content, top to bottom. */
+function contentBands(els: Rect[]): [number, number][] {
+  const iv = els.map((r) => [r[1], r[3]] as [number, number]).sort((a, b) => a[0] - b[0]);
+  const out: [number, number][] = [];
+  for (const [t, bt] of iv) {
+    const last = out[out.length - 1];
+    if (last && t <= last[1] + 0.5) last[1] = Math.max(last[1], bt);
+    else out.push([t, bt]);
+  }
+  return out;
+}
+
+/**
+ * Places where space can be inserted cleanly: just below each band of content.
+ * "major" marks gaps clearly bigger than normal line spacing (between paragraphs, questions,
+ * list items), which is where answer space usually goes.
+ */
+function spaceCuts(index: number): { y: number; major: boolean }[] {
+  const page = loadPage(index);
+  const b = page.getBounds();
+  const bands = contentBands(pageElements(page));
+  const gaps = bands.map((band, i) => (bands[i + 1]?.[0] ?? b[3]) - band[1]);
+  const inner = gaps.slice(0, -1).filter((g) => g >= 0).sort((x, y) => x - y);
+  const lineGap = inner.length ? inner[Math.floor(inner.length / 3)] : 3; // typical spacing between lines
+  const cuts: { y: number; major: boolean }[] = [];
+  bands.forEach((band, i) => {
+    const gap = gaps[i];
+    if (gap < 1.5) return;
+    cuts.push({ y: band[1] + Math.min(4, gap / 2), major: i === bands.length - 1 || gap > Math.max(lineGap * 1.8, lineGap + 4) });
+  });
+  return cuts;
+}
+
+/**
+ * Insert `gap` points of blank space at height `cut` on a page. Content below the cut moves
+ * down; whatever no longer fits moves to a new page inserted right after. The page is redrawn
+ * from its own content (as a form XObject), so text stays real and selectable.
+ */
+function insertSpace(index: number, cut: number, gap: number) {
+  return op("Add space", undefined, (d) => {
+    const page = d.loadPage(index);
+    const pobj = page.getObject();
+    const rot = pobj.getInheritable("Rotate");
+    if (rot.isNumber() && rot.asNumber() % 360 !== 0) throw new Error("Rotate this page back to upright before adding space.");
+    const b = page.getBounds();
+    const H = b[3];
+    const els = pageElements(page);
+
+    // A page number or footer near the bottom stays where it is.
+    const footerZone = b[1] + (H - b[1]) * 0.9;
+    const footer = els.filter((e) => e[1] >= footerZone);
+    const body = els.filter((e) => e[1] < footerZone);
+    const footerTop = footer.length && body.every((e) => e[3] < Math.min(...footer.map((f) => f[1])) - 2)
+      ? Math.min(...footer.map((f) => f[1])) - 2 : null;
+    const bodyEnd = footerTop ?? H;
+    const contentBottom = Math.max(b[1], ...body.map((e) => e[3]));
+    const limit = Math.min(bodyEnd - 6, Math.max(contentBottom, H - 54));
+    const topMargin = Math.min(108, Math.max(36, Math.min(...body.map((e) => e[1]), 72) - b[1])) + b[1];
+
+    // Never cut through a line: move the cut up above anything that straddles it.
+    let y = cut;
+    for (;;) {
+      const straddler = body.find((e) => e[1] < y - 0.5 && e[3] > y + 0.5);
+      if (!straddler) break;
+      y = straddler[1] - 1;
+    }
+
+    // Decide what spills onto the next page, splitting only between lines.
+    const below = body.filter((e) => e[1] >= y - 0.5);
+    let split = Infinity;
+    for (const e of below) if (e[3] + gap > limit) split = Math.min(split, e[1]);
+    if (Number.isFinite(split)) {
+      for (let changed = true; changed;) {
+        changed = false;
+        for (const e of below) if (e[1] < split - 0.5 && e[3] > split + 0.5) { split = e[1]; changed = true; }
+      }
+      split = Math.max(y, split - 1);
+    }
+    const spills = Number.isFinite(split);
+
+    // Turn the original page content into a reusable form XObject.
+    const contents = pobj.get("Contents");
+    const parts: Uint8Array[] = [];
+    // Streams must be read through their reference; resolving first drops the stream data.
+    const read = (o: PDFObject) => { if (o.isStream()) parts.push(o.readStream().asUint8Array().slice()); };
+    if (contents.isArray()) contents.forEach((c) => read(c)); else if (!contents.isNull()) read(contents);
+    const enc = new TextEncoder();
+    const chunks = [enc.encode("q\n"), ...parts.flatMap((p) => [p, enc.encode("\n")]), enc.encode("Q\n")];
+    const body8 = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    chunks.reduce((o, c) => (body8.set(c, o), o + c.length), 0);
+    const mediabox = pobj.getInheritable("MediaBox");
+    const form = d.addStream(body8, {
+      Type: "XObject", Subtype: "Form", BBox: mediabox, Resources: pobj.getInheritable("Resources"),
+    });
+
+    const inv = fzToPdf(page);
+    const wide = (y0: number, y1: number): Rect => [b[0] - 2000, y0, b[2] + 2000, y1];
+    // Draw the part of the original page between y0 and y1 (page space), moved down by dy.
+    const slice = (y0: number, y1: number, dy: number) => {
+      if (y1 <= y0) return "";
+      const r = mupdf.Rect.transform(wide(y0 + dy, y1 + dy), inv);
+      const v = applyVec(inv, [0, dy]);
+      return `q ${num(r[0])} ${num(r[1])} ${num(r[2] - r[0])} ${num(r[3] - r[1])} re W n 1 0 0 1 ${num(v[0])} ${num(v[1])} cm /PgSp Do Q\n`;
+    };
+    const resources = () => d.addObject({ XObject: { PgSp: form } });
+
+    let ops = slice(-5000, y, 0); // everything above the cut stays put
+    ops += slice(y, spills ? split : (footerTop ?? H + 5000), gap); // the part below moves down
+    if (footerTop !== null) ops += slice(footerTop, H + 5000, 0); // footer stays at the bottom
+    pobj.put("Contents", d.addStream(ops, {}));
+    pobj.put("Resources", resources());
+
+    if (spills) {
+      const shift = topMargin - split;
+      const newOps = slice(split, footerTop ?? H + 5000, shift);
+      const mb = [0, 1, 2, 3].map((i) => mediabox.get(i).asNumber()) as Rect;
+      const np = d.addPage(mb, 0, resources(), newOps);
+      const crop = pobj.getInheritable("CropBox");
+      if (!crop.isNull()) np.put("CropBox", crop);
+      d.insertPage(index + 1, np);
+    }
+    return { newPage: spills };
+  });
+}
+
 // ---------------------------------------------------------------- search
 
 function search(needle: string): SearchHit[] {
@@ -962,7 +1122,7 @@ const api = {
   addAnnot, listAnnots, deleteAnnot, listWidgets, setWidget, rotatePages, deletePages, reorder,
   insertBlank, duplicatePage, mergeIn, extract, search, watermark, pageNumbers, addOcrLayer,
   getMetadata, setMetadata, save, exportImages, exportText, exportHtml, exportSvg, docxModel,
-  anyToPdf, undo, redo, rename,
+  anyToPdf, undo, redo, rename, spaceCuts, insertSpace,
 };
 export type WorkerApi = typeof api;
 

@@ -2,7 +2,7 @@ import type { FontChoice, RGB } from "./pdf/types";
 
 export type Tool =
   | "select" | "editText" | "addText" | "highlight" | "underline" | "strikeout" | "ink" | "rect" | "ellipse"
-  | "line" | "arrow" | "note" | "image" | "signature" | "whiteout" | "redact" | "forms";
+  | "line" | "arrow" | "note" | "image" | "signature" | "whiteout" | "redact" | "forms" | "space";
 
 export interface ToolOptions {
   color: string;
@@ -13,6 +13,7 @@ export interface ToolOptions {
   size: number;
   bold: boolean;
   italic: boolean;
+  space: number; // points of answer space to insert
 }
 
 export const defaultOptions: ToolOptions = {
@@ -24,6 +25,7 @@ export const defaultOptions: ToolOptions = {
   size: 12,
   bold: false,
   italic: false,
+  space: 144,
 };
 
 export const DRAG_TOOLS: Tool[] = [
