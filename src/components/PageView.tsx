@@ -101,7 +101,7 @@ export const PageView = memo(function PageView(p: Props) {
     if (tool === "forms") pdf.listWidgets(index).then((w) => !cancelled && setWidgets(w)).catch(() => {});
     if (tool === "space") pdf.spaceCuts(index).then((c) => !cancelled && setCuts(c)).catch(() => {});
     return () => { cancelled = true; };
-  }, [visible, index, rev, tool]);
+  }, [visible, index, rev, tool, p.opts.keepFooters]);
 
   useEffect(() => { setEditing(null); setSelAnnot(null); }, [tool, rev]);
 
@@ -234,7 +234,7 @@ export const PageView = memo(function PageView(p: Props) {
         <canvas ref={canvasRef} style={{ width: "100%", height: "100%" }} />
 
         {tool === "arrange" && visible && (
-          <BlockArranger index={index} scale={s} rev={rev} canvas={canvasRef} run={p.run} />
+          <BlockArranger index={index} scale={s} rev={rev} canvas={canvasRef} run={p.run} keepFooters={p.opts.keepFooters} />
         )}
 
         {tool === "space" && spaceAt !== null && (

@@ -74,7 +74,16 @@ export default function App() {
   const [doc, setDoc] = useState<DocInfo | null>(null);
   const [zoom, setZoom] = useState(1);
   const [tool, setTool] = useState<Tool>("editText");
-  const [opts, setOpts] = useState<ToolOptions>(defaultOptions);
+  const [opts, setOpts] = useState<ToolOptions>(() => {
+    let keepFooters = true;
+    try { keepFooters = localStorage.getItem("keepFooters") !== "off"; } catch { /* storage blocked */ }
+    return { ...defaultOptions, keepFooters };
+  });
+  // Tell the engine whether page numbers stay put (and remember the choice).
+  useEffect(() => {
+    pdf.setKeepFooters(opts.keepFooters).catch(() => {});
+    try { localStorage.setItem("keepFooters", opts.keepFooters ? "on" : "off"); } catch { /* storage blocked */ }
+  }, [opts.keepFooters]);
   const [busy, setBusy] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [current, setCurrent] = useState(0);
@@ -404,12 +413,18 @@ export default function App() {
                   )}
                 </div>
               )}
-              {tool === "space" && (
+              {(tool === "space" || tool === "arrange") && (
                 <div className="opts">
-                  <label>Space
-                    <input type="number" min={0.25} max={9} step={0.25} value={opts.space / 72}
-                      onChange={(e) => setOpts({ ...opts, space: Math.min(9, Math.max(0.25, +e.target.value || 0.25)) * 72 })} />
-                    inches
+                  {tool === "space" && (
+                    <label>Space
+                      <input type="number" min={0.25} max={9} step={0.25} value={opts.space / 72}
+                        onChange={(e) => setOpts({ ...opts, space: Math.min(9, Math.max(0.25, +e.target.value || 0.25)) * 72 })} />
+                      inches
+                    </label>
+                  )}
+                  <label title="When on, page numbers and footers stay at the bottom of each page while content moves. Turn off if a line near the bottom won't move.">
+                    <input type="checkbox" checked={opts.keepFooters} onChange={(e) => setOpts({ ...opts, keepFooters: e.target.checked })} />
+                    Keep page numbers in place
                   </label>
                 </div>
               )}

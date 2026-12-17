@@ -750,7 +750,7 @@ function spaceCuts(index: number): { y: number; major: boolean }[] {
   const bands = contentBands(pageElements(page));
   const gaps = bands.map((band, i) => (bands[i + 1]?.[0] ?? b[3]) - band[1]);
   const inner = gaps.slice(0, -1).filter((g) => g >= 0).sort((x, y) => x - y);
-  const lineGap = inner.length ? inner[Math.floor(inner.length / 3)] : 3; // typical spacing between lines
+  const lineGap = inner.length >= 3 ? Math.min(8, Math.max(1, inner[Math.floor(inner.length / 3)])) : 3; // typical spacing between lines
   const cuts: { y: number; major: boolean }[] = [];
   bands.forEach((band, i) => {
     const gap = gaps[i];
@@ -760,19 +760,33 @@ function spaceCuts(index: number): { y: number; major: boolean }[] {
   return cuts;
 }
 
+// Whether page numbers / footers stay fixed when content moves (the user can turn this off).
+let keepFooters = true;
+function setKeepFooters(on: boolean) {
+  keepFooters = on;
+  lineCache.clear();
+}
+
+const PAGE_NUMBER = /^(page\s*)?[-–—]?\s*([0-9]{1,4}|[ivxlcdm]{1,7})\s*[-–—]?(\s*(of|\/)\s*[0-9]{1,4})?$/i;
+
 /**
- * A footer is a line or two of short text (a page number, "Page 3 of 5", a course code).
- * A question or paragraph that happens to sit low on the page has long lines, so it isn't one.
+ * A footer must look like one: a page number ("2", "ii", "Page 2", "2 of 5", "– 2 –"), or a
+ * line or two of short text centred on the page. A left-aligned line such as "(b) Find E(X)."
+ * that happens to sit low on the page is not a footer.
  */
 function looksLikeFooter(page: PDFPage, top: number) {
-  const lines: string[] = [];
-  let cur = "", bbox: Rect | null = null;
+  const b = page.getBounds();
+  const lines: { text: string; box: Rect }[] = [];
+  let cur = "", box: Rect | null = null;
   page.toStructuredText("").walk({
-    beginLine(b) { cur = ""; bbox = b as Rect; },
+    beginLine(bb) { cur = ""; box = bb as Rect; },
     onChar(c) { cur += c; },
-    endLine() { if (bbox && bbox[1] >= top - 1 && cur.trim()) lines.push(cur.trim()); },
+    endLine() { if (box && box[1] >= top - 1 && cur.trim()) lines.push({ text: cur.trim(), box }); },
   });
-  return lines.length <= 2 && lines.every((t) => t.length <= 40);
+  if (!lines.length || lines.length > 2) return false;
+  if (lines.every((l) => PAGE_NUMBER.test(l.text))) return true;
+  const W = b[2] - b[0], mid = (b[0] + b[2]) / 2;
+  return lines.every((l) => l.text.length <= 40 && Math.abs((l.box[0] + l.box[2]) / 2 - mid) < W * 0.08);
 }
 
 /** Where content sits on a page: body elements, a fixed footer (page number) and usable limits. */
@@ -792,7 +806,7 @@ function pageFootprint(page: PDFPage) {
     while (j > 0 && bands[j][0] - bands[j - 1][1] < 6) j--; // lines closer than 6pt belong together
     const fTop = bands[j][0];
     const inZone = fTop >= b[1] + (H - b[1]) * 0.85;
-    if (j > 0 && inZone && bands[bands.length - 1][1] - fTop <= 30 && looksLikeFooter(page, fTop)) footerTop = fTop - 2;
+    if (keepFooters && j > 0 && inZone && bands[bands.length - 1][1] - fTop <= 30 && looksLikeFooter(page, fTop)) footerTop = fTop - 2;
   }
   const body = footerTop === null ? els : els.filter((e) => e[1] < footerTop!);
   const contentBottom = Math.max(b[1], ...body.map((e) => e[3]));
@@ -961,7 +975,8 @@ function blocksOf(page: PDFPage) {
   const bands = contentBands(body);
   const gaps = bands.slice(0, -1).map((band, i) => bands[i + 1][0] - band[1]);
   const sorted = gaps.filter((g) => g >= 0).sort((x, y) => x - y);
-  const lineGap = sorted.length ? sorted[Math.floor(sorted.length / 3)] : 3;
+  // Typical spacing between lines; pages with only a few gaps (or one huge one) fall back to normal text spacing.
+  const lineGap = sorted.length >= 3 ? Math.min(8, Math.max(1, sorted[Math.floor(sorted.length / 3)])) : 3;
   const isBreak = (g: number) => g > Math.max(lineGap * 1.8, lineGap + 4);
   const blocks: Block[] = [];
   bands.forEach((band, i) => {
@@ -1476,7 +1491,7 @@ const api = {
   addAnnot, listAnnots, deleteAnnot, listWidgets, setWidget, rotatePages, deletePages, reorder,
   insertBlank, duplicatePage, mergeIn, extract, search, watermark, pageNumbers, addOcrLayer,
   getMetadata, setMetadata, save, exportImages, exportText, exportHtml, exportSvg, docxModel,
-  anyToPdf, undo, redo, rename, spaceCuts, insertSpace, pageBlocks, arrangeBlocks, moveBlock, sessionBytes,
+  anyToPdf, undo, redo, rename, spaceCuts, insertSpace, pageBlocks, arrangeBlocks, moveBlock, sessionBytes, setKeepFooters,
 };
 export type WorkerApi = typeof api;
 

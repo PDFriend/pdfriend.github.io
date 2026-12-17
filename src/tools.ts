@@ -14,6 +14,7 @@ export interface ToolOptions {
   bold: boolean;
   italic: boolean;
   space: number; // points of answer space to insert
+  keepFooters: boolean; // page numbers stay fixed when content moves
 }
 
 export const defaultOptions: ToolOptions = {
@@ -26,6 +27,7 @@ export const defaultOptions: ToolOptions = {
   bold: false,
   italic: false,
   space: 144,
+  keepFooters: true,
 };
 
 export const DRAG_TOOLS: Tool[] = [

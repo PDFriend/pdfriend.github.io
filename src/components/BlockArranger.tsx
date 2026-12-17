@@ -92,12 +92,13 @@ interface Props {
   index: number;
   scale: number;
   rev: string;
+  keepFooters: boolean; // refetch blocks when this changes
   canvas: React.RefObject<HTMLCanvasElement | null>;
   run: (fn: () => Promise<unknown>, busy?: string) => Promise<boolean>;
 }
 
 /** Drag questions and paragraphs up and down a page, or onto the previous or next page. */
-export function BlockArranger({ index, scale, rev, canvas, run }: Props) {
+export function BlockArranger({ index, scale, rev, canvas, run, keepFooters }: Props) {
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [limit, setLimit] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -118,7 +119,7 @@ export function BlockArranger({ index, scale, rev, canvas, run }: Props) {
       .then((r) => { if (!cancelled) { setBlocks(r.blocks); setLimit(r.limit); setError(null); } })
       .catch((e) => { if (!cancelled) { setBlocks([]); setError(e instanceof Error ? e.message : String(e)); } });
     return () => { cancelled = true; };
-  }, [index, rev]);
+  }, [index, rev, keepFooters]);
 
   // Register this page so a drag that started elsewhere can land here.
   useEffect(() => {
