@@ -65,7 +65,7 @@ const HINTS: Partial<Record<Tool, string>> = {
   whiteout: "Drag a box to cover content with white.",
   redact: "Drag a box. Everything under it is permanently removed: text, images and graphics.",
   select: "Click an annotation to select it. Drag sticky notes to move them; double-click to edit.",
-  arrange: "Drag a question or paragraph up or down. Others only move if they'd overlap; drop it above another to reorder. Arrow keys nudge.",
+  arrange: "Drag a block up or down, or onto another page. Hover a block to split it between lines (✂) or join it with the one above.",
   space: "Hover between questions and click to open up blank space (hold Shift to pick any line). Anything that no longer fits moves onto a new page.",
 };
 

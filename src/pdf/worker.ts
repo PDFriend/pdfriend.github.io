@@ -856,12 +856,12 @@ function spaceCuts(index: number): { y: number; major: boolean }[] {
   const bands = contentBands(pageElements(page));
   const gaps = bands.map((band, i) => (bands[i + 1]?.[0] ?? b[3]) - band[1]);
   const inner = gaps.slice(0, -1).filter((g) => g >= 0).sort((x, y) => x - y);
-  const lineGap = inner.length >= 3 ? Math.min(8, Math.max(1, inner[Math.floor(inner.length / 3)])) : 3; // typical spacing between lines
+  const lineGap = inner.length >= 3 ? Math.min(6, Math.max(1, inner[Math.floor(inner.length / 4)])) : 3; // typical spacing between lines
   const cuts: { y: number; major: boolean }[] = [];
   bands.forEach((band, i) => {
     const gap = gaps[i];
     if (gap < 1.5) return;
-    cuts.push({ y: band[1] + Math.min(4, gap / 2), major: i === bands.length - 1 || gap > Math.max(lineGap * 1.8, lineGap + 4) });
+    cuts.push({ y: band[1] + Math.min(4, gap / 2), major: i === bands.length - 1 || gap > Math.max(lineGap * 1.7, lineGap + 3.5) });
   });
   return cuts;
 }
@@ -1082,8 +1082,10 @@ function blocksOf(page: PDFPage) {
   const gaps = bands.slice(0, -1).map((band, i) => bands[i + 1][0] - band[1]);
   const sorted = gaps.filter((g) => g >= 0).sort((x, y) => x - y);
   // Typical spacing between lines; pages with only a few gaps (or one huge one) fall back to normal text spacing.
-  const lineGap = sorted.length >= 3 ? Math.min(8, Math.max(1, sorted[Math.floor(sorted.length / 3)])) : 3;
-  const isBreak = (g: number) => g > Math.max(lineGap * 1.8, lineGap + 4);
+  // Typical spacing between lines of a paragraph: one of the tighter gaps on the page (formulas
+  // and lists add bigger gaps that shouldn't count), within normal text spacing.
+  const lineGap = sorted.length >= 3 ? Math.min(6, Math.max(1, sorted[Math.floor(sorted.length / 4)])) : 3;
+  const isBreak = (g: number) => g > Math.max(lineGap * 1.7, lineGap + 3.5);
   const blocks: Block[] = [];
   bands.forEach((band, i) => {
     if (i === 0 || isBreak(gaps[i - 1])) blocks.push({ top: band[0], bottom: band[1], lines: [[band[0], band[1]]] });
@@ -1249,7 +1251,8 @@ function arrangeBlocks(index: number, moves: Move[]) {
     pageFootprint(page); // checks the page can be rearranged
     const src = pagePieces(d, page);
     const known = blocksOf(page).blocks;
-    const linesFor = (m: Move) => known.find((b) => Math.abs(b.top - m.top) < 1.5 && Math.abs(b.bottom - m.bottom) < 1.5)?.lines;
+    const allLines = known.flatMap((b) => b.lines ?? [[b.top, b.bottom] as [number, number]]);
+    const linesFor = (m: Move) => allLines.filter(([t, bt]) => t >= m.top - 1.5 && bt <= m.bottom + 1.5);
     const pads = blockPads(moves);
     const newPages = layOut(d, page, index, moves.map((m) => ({ ...m, src, pad: pads.get(m)!, lines: m.lines ?? linesFor(m) })), src);
     return { newPages };
@@ -1269,10 +1272,15 @@ function moveBlock(src: number, block: Block, dst: number, dstMoves: Move[], to:
     const sSrc = pagePieces(d, sp);
     const dSrc = pagePieces(d, dp);
 
-    // Find the block on the source page so its padding respects its neighbours there.
-    const match = sInfo.blocks.find((b) => Math.abs(b.top - block.top) < 1.5 && Math.abs(b.bottom - block.bottom) < 1.5);
-    if (!match) throw new Error("That block changed while you were dragging it. Please try again.");
-    const sPad = blockPads(sInfo.blocks).get(match)!;
+    // The block may be one the user split or joined, so work from the page's lines: take the
+    // lines inside it, and pad it so the clip never reaches the lines around it.
+    const allLines = sInfo.blocks.flatMap((b) => b.lines ?? [[b.top, b.bottom] as [number, number]]);
+    const inside = allLines.filter(([t, bt]) => t >= block.top - 1.5 && bt <= block.bottom + 1.5);
+    if (!inside.length) throw new Error("That block changed while you were dragging it. Please try again.");
+    const match: Block = { top: Math.min(...inside.map((l) => l[0])), bottom: Math.max(...inside.map((l) => l[1])), lines: inside };
+    const prevBottom = Math.max(-FAR, ...allLines.filter((l) => l[1] <= match.top + 0.5 && !inside.includes(l)).map((l) => l[1]));
+    const nextTop = Math.min(FAR, ...allLines.filter((l) => l[0] >= match.bottom - 0.5 && !inside.includes(l)).map((l) => l[0]));
+    const sPad: [number, number] = [Math.min(4, (match.top - prevBottom) / 2), Math.min(4, (nextTop - match.bottom) / 2)];
 
     // Source: everything except the moved block stays exactly where it was.
     writePieces(d, sp, [...slicePieces(sSrc, -FAR, match.top - sPad[0], 0), ...slicePieces(sSrc, match.bottom + sPad[1], FAR, 0)]);

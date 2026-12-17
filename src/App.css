@@ -436,3 +436,20 @@ button.small { padding: 4px 9px; font-size: 12.5px; }
   .editor .sidebar { display: flex; position: absolute; left: 0; top: 0; bottom: 0; z-index: 8; background: var(--panel); box-shadow: var(--shadow-lg); }
   .docs-toolbar { margin: 6px 8px 0; }
 }
+
+/* split / join blocks in the Move tool */
+.block-split {
+  position: absolute; left: 0; right: 0; height: 14px; padding: 0; border: none; background: transparent;
+  display: flex; align-items: center; justify-content: flex-start; cursor: pointer; opacity: 0; z-index: 2;
+}
+.block-split::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 1.5px dashed var(--accent); opacity: 0.35; }
+.block-split svg { position: relative; margin-left: -20px; background: var(--panel); color: var(--accent); border: 1px solid var(--border-strong); border-radius: 50%; padding: 2px; box-sizing: content-box; }
+.block-box:hover .block-split { opacity: 1; }
+.block-split:hover::before { opacity: 1; border-top-width: 2px; }
+.block-split:hover:not(:disabled) { background: rgb(var(--accent-rgb) / 0.08); border: none; }
+.block-join {
+  position: absolute; top: -13px; right: 8px; display: none; align-items: center; gap: 4px; z-index: 3;
+  font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--panel); color: var(--accent);
+  border: 1px solid var(--border-strong); box-shadow: var(--shadow);
+}
+.block-box:hover .block-join, .block-box:focus-visible .block-join { display: inline-flex; }

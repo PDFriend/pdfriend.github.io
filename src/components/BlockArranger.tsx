@@ -1,8 +1,8 @@
-import { GripVertical } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { GripVertical, Link2, Scissors } from "lucide-react";
+import { memo, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { pdf } from "../pdf/client";
 
-interface Block { top: number; bottom: number }
+interface Block { top: number; bottom: number; lines?: [number, number][] }
 interface Placed extends Block { to: number }
 
 const PAD = 3; // points of breathing room drawn around each block
@@ -99,7 +99,30 @@ interface Props {
 
 /** Drag questions and paragraphs up and down a page, or onto the previous or next page. */
 export function BlockArranger({ index, scale, rev, canvas, run, keepFooters }: Props) {
-  const [blocks, setBlocks] = useState<Block[]>([]);
+  const [raw, setRaw] = useState<Block[]>([]);
+  // The user's own corrections to the detected blocks: split points (between two lines) and
+  // joins (a block merged into the one above). They last until the page changes.
+  const [cuts, setCuts] = useState<number[]>([]);
+  const [joins, setJoins] = useState<number[]>([]);
+  const blocks = useMemo(() => {
+    const near = (list: number[], y: number) => list.some((v) => Math.abs(v - y) < 0.6);
+    const split = raw.flatMap((b) => {
+      const ls = b.lines?.length ? b.lines : [[b.top, b.bottom] as [number, number]];
+      const parts: [number, number][][] = [[ls[0]]];
+      for (let i = 1; i < ls.length; i++) {
+        if (near(cuts, (ls[i - 1][1] + ls[i][0]) / 2)) parts.push([]);
+        parts[parts.length - 1].push(ls[i]);
+      }
+      return parts.map((p) => ({ top: p[0][0], bottom: Math.max(...p.map((l) => l[1])), lines: p }));
+    });
+    const out: Block[] = [];
+    for (const b of split) {
+      const last = out[out.length - 1];
+      if (last && near(joins, b.top)) out[out.length - 1] = { top: last.top, bottom: Math.max(last.bottom, b.bottom), lines: [...(last.lines ?? []), ...(b.lines ?? [])] };
+      else out.push(b);
+    }
+    return out;
+  }, [raw, cuts, joins]);
   const [limit, setLimit] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -116,8 +139,8 @@ export function BlockArranger({ index, scale, rev, canvas, run, keepFooters }: P
   useEffect(() => {
     let cancelled = false;
     pdf.pageBlocks(index)
-      .then((r) => { if (!cancelled) { setBlocks(r.blocks); setLimit(r.limit); setError(null); } })
-      .catch((e) => { if (!cancelled) { setBlocks([]); setError(e instanceof Error ? e.message : String(e)); } });
+      .then((r) => { if (!cancelled) { setRaw(r.blocks); setCuts([]); setJoins([]); setLimit(r.limit); setError(null); } })
+      .catch((e) => { if (!cancelled) { setRaw([]); setError(e instanceof Error ? e.message : String(e)); } });
     return () => { cancelled = true; };
   }, [index, rev, keepFooters]);
 
@@ -259,6 +282,30 @@ export function BlockArranger({ index, scale, rev, canvas, run, keepFooters }: P
           onPointerDown={(e) => startDrag(e, i)} onKeyDown={(e) => onKey(e, i)}
           tabIndex={0} role="button" aria-label={`Move block ${i + 1} (arrow keys nudge it)`}>
           <span className="block-grip"><GripVertical size={14} /></span>
+          {/* Split between any two lines of this block */}
+          {(b.lines ?? []).slice(1).map((l, k) => {
+            const mid = ((b.lines![k][1]) + l[0]) / 2;
+            return (
+              <button key={k} className="block-split" style={{ top: y(mid - (b.top - PAD)) - 7 }}
+                title="Split the block here" aria-label="Split the block here"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  // Undo any join at this spot, and cut here (the cut matters when both lines
+                  // were detected as one block).
+                  setJoins((js) => js.filter((j) => Math.abs(j - l[0]) >= 0.6));
+                  setCuts((c) => [...c, mid]);
+                }}>
+                <Scissors size={12} />
+              </button>
+            );
+          })}
+          {i > 0 && (
+            <button className="block-join" title="Join with the block above" onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); setJoins((j) => [...j, b.top]); setCuts((c) => c.filter((v) => !(v > blocks[i - 1].bottom - 0.5 && v < b.top + 0.5))); }}>
+              <Link2 size={12} /> Join ↑
+            </button>
+          )}
         </div>
       ))}
 
