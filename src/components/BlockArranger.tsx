@@ -139,9 +139,13 @@ export function BlockArranger({ index, scale, rev, canvas, run }: Props) {
       own: blocks.map((b, k) => (k === i ? null : { ...b, to: b.top })),
     };
     setDrag(current);
+    // Hold on to the pointer so releasing it outside the window still ends the drag.
+    const root = rootRef.current!;
+    try { root.setPointerCapture(e.pointerId); } catch { /* not all pointers can be captured */ }
 
     let queued = false;
     const update = () => {
+      if (ended) return;
       queued = false;
       // Which page is under the pointer? Between pages, keep the last one.
       const hit = (document.elementFromPoint(lastX, lastY) as HTMLElement | null)?.closest("[data-page]") as HTMLElement | null;
@@ -169,12 +173,23 @@ export function BlockArranger({ index, scale, rev, canvas, run }: Props) {
     };
     raf = requestAnimationFrame(tick);
 
-    const move = (ev: PointerEvent) => { lastX = ev.clientX; lastY = ev.clientY; schedule(); };
+    const move = (ev: PointerEvent) => {
+      // No button held any more: the release happened somewhere we didn't hear about. Drop here.
+      if (ev.pointerType === "mouse" && ev.buttons === 0) { finish(true); return; }
+      lastX = ev.clientX; lastY = ev.clientY; schedule();
+    };
+    let ended = false;
     const finish = async (commit: boolean) => {
+      if (ended) return;
+      ended = true;
       cancelAnimationFrame(raf);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("blur", cancel);
       window.removeEventListener("keydown", key, true);
+      try { root.releasePointerCapture(e.pointerId); } catch { /* already released */ }
       const c = current;
       const moved = c.target !== c.src || c.own.some((m) => m && Math.abs(m.to - m.top) > 0.5) || Math.abs(c.to - c.block.top) > 0.5;
       if (!commit || !moved) return setDrag(null);
@@ -182,13 +197,19 @@ export function BlockArranger({ index, scale, rev, canvas, run }: Props) {
       setDrag({ ...c, committing: true });
       // Only pages that are on screen (mounted) will redraw; don't wait for the others.
       const rendered = waitForRender([...new Set([c.src, c.target])].filter((p) => pages.has(p)), 2500);
+      // Never leave the page stuck waiting, whatever happens below.
+      const safety = setTimeout(() => { if (drag?.committing) setDrag(null); }, 10000);
       const ok = c.target === c.src
         ? await run(() => pdf.arrangeBlocks(c.src, c.own.map((m, k) => m ?? { ...blocks[k], to: c.to })), "Moving")
         : await run(() => pdf.moveBlock(c.src, c.block, c.target, c.own.filter((m): m is Placed => m !== null), c.to), `Moving to page ${c.target + 1}`);
       if (ok) await rendered;
+      clearTimeout(safety);
       setDrag(null);
     };
     const up = () => { finish(true); };
+    const cancel = () => { finish(false); };
+    // A click while a drag is somehow still going drops the block where it's shown.
+    const down = (ev: PointerEvent) => { ev.stopPropagation(); ev.preventDefault(); finish(true); };
     // Esc cancels the drag only (it shouldn't also switch tools), so catch it first.
     const key = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape") return;
@@ -198,6 +219,9 @@ export function BlockArranger({ index, scale, rev, canvas, run }: Props) {
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("blur", cancel);
     window.addEventListener("keydown", key, true);
   };
 

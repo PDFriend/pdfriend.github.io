@@ -1391,6 +1391,11 @@ function redo() {
   return info();
 }
 
+/** The document as it is now, for keeping across page reloads (never for encrypted files). */
+function sessionBytes(): Uint8Array | null {
+  return encrypted ? null : snapshot();
+}
+
 /** Change the file name used for downloads. */
 function rename(name: string): DocInfo {
   const clean = name.trim().replace(/[\\/:*?"<>|]+/g, "-").replace(/\.pdf$/i, "");
@@ -1405,7 +1410,7 @@ const api = {
   addAnnot, listAnnots, deleteAnnot, listWidgets, setWidget, rotatePages, deletePages, reorder,
   insertBlank, duplicatePage, mergeIn, extract, search, watermark, pageNumbers, addOcrLayer,
   getMetadata, setMetadata, save, exportImages, exportText, exportHtml, exportSvg, docxModel,
-  anyToPdf, undo, redo, rename, spaceCuts, insertSpace, pageBlocks, arrangeBlocks, moveBlock,
+  anyToPdf, undo, redo, rename, spaceCuts, insertSpace, pageBlocks, arrangeBlocks, moveBlock, sessionBytes,
 };
 export type WorkerApi = typeof api;
 

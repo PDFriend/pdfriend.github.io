@@ -19,6 +19,7 @@ import { SignaturePad } from "./components/SignaturePad";
 import { ToolsDialog, type ToolId } from "./components/ToolsDialog";
 import { initAnalytics, track } from "./lib/analytics";
 import { download, OPENABLE, pickFiles, readFile } from "./lib/files";
+import { clearSession, loadSession, saveSession } from "./lib/session";
 import { pdf, warmUp } from "./pdf/client";
 import type { DocInfo, Rect, SearchHit } from "./pdf/types";
 import { defaultOptions, type Tool, type ToolOptions } from "./tools";
@@ -92,6 +93,7 @@ export default function App() {
   });
   const [renameOpen, setRenameOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const savePending = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { warmUp().catch((e) => setToastMsg(e.message)); initAnalytics(); }, []);
@@ -137,8 +139,8 @@ export default function App() {
     setZoom(Math.min(2, Math.max(0.25, (el.clientWidth - 64) / (w * (96 / 72)))));
   }, []);
 
-  const openBytes = useCallback(async (bytes: Uint8Array, name: string, password?: string) => {
-    setBusy(`Opening ${name}`);
+  const openBytes = useCallback(async (bytes: Uint8Array, name: string, password?: string, restored = false) => {
+    setBusy(restored ? "Reopening your document" : `Opening ${name}`);
     try {
       const res = await pdf.open(bytes, name, password);
       if ("needsPassword" in res) {
@@ -146,7 +148,8 @@ export default function App() {
         return;
       }
       setPwPrompt(null);
-      track(name.toLowerCase().endsWith(".pdf") ? "open-pdf" : "open-other-file");
+      if (restored) setToastMsg("Picked up where you left off.");
+      else track(name.toLowerCase().endsWith(".pdf") ? "open-pdf" : "open-other-file");
       setDoc(res);
       setHits([]);
       setQuery("");
@@ -269,10 +272,39 @@ export default function App() {
   });
 
   useEffect(() => {
-    const warn = (e: BeforeUnloadEvent) => { if (doc?.canUndo) e.preventDefault(); };
+    // Only warn when a change hasn't been saved to this browser yet (a reload would lose it).
+    const warn = (e: BeforeUnloadEvent) => { if (savePending.current) e.preventDefault(); };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [doc?.canUndo]);
+  }, []);
+
+  // Reopen the document that was open before a reload.
+  useEffect(() => {
+    loadSession().then((s) => { if (s && s.bytes?.length) openBytes(s.bytes, s.name, undefined, true); });
+  }, [openBytes]);
+
+  // Keep the open document saved in this browser, shortly after each change.
+  useEffect(() => {
+    if (!doc) return;
+    if (doc.encrypted) { clearSession(); return; } // never store an unlocked copy of a protected file
+    savePending.current = true;
+    const t = setTimeout(async () => {
+      try {
+        const bytes = await pdf.sessionBytes();
+        if (bytes) await saveSession({ name: doc.name, bytes, savedAt: Date.now() });
+      } finally {
+        savePending.current = false;
+      }
+    }, 500);
+    return () => clearTimeout(t);
+  }, [doc?.version, doc?.name, doc?.encrypted]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const closeDoc = () => {
+    if (!doc || !confirm("Close this document? Download it first if you want to keep your changes.")) return;
+    clearSession();
+    setDoc(null);
+    setTool("editText");
+  };
 
   const hitsByPage = useMemo(() => {
     const m = new Map<number, Rect[]>();
@@ -291,7 +323,7 @@ export default function App() {
       onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files[0]; if (f) openFile(f); }}
     >
       <header className="topbar">
-        <div className="brand"><div className="brand-mark"><PenLine size={17} /></div><span>PDFriend</span></div>
+        <button className="brand" onClick={closeDoc} disabled={!doc} title={doc ? "Close document and go to the home page" : undefined}><div className="brand-mark"><PenLine size={17} /></div><span>PDFriend</span></button>
         {doc && <button className="file-name" onClick={() => setRenameOpen(true)} title="Rename file">{doc.name}</button>}
         <button onClick={() => openFile()} title="Open (⌘O)"><FolderOpen size={16} /> <span className="lbl">Open</span></button>
         {doc && (
