@@ -783,17 +783,16 @@ function pageFootprint(page: PDFPage) {
   const b = page.getBounds();
   const H = b[3];
   const els = pageElements(page);
-  // A page number or footer stays where it is: a small strip at the very bottom, clearly
-  // separated from the text above. Body text that has been pushed low doesn't count.
-  const footerZone = b[1] + (H - b[1]) * 0.9;
+  // A page number or footer stays where it is. Look at the bottom-most separate block on the
+  // page: if it sits in the bottom 15% and is a line or two of short text, it's the footer.
   const bands = contentBands(els);
-  let i = bands.length - 1;
-  while (i >= 0 && bands[i][0] >= footerZone) i--;
   let footerTop: number | null = null;
-  if (i < bands.length - 1) {
-    const fTop = bands[i + 1][0];
-    const gapAbove = i >= 0 ? fTop - bands[i][1] : Infinity;
-    if (gapAbove >= 12 && bands[bands.length - 1][1] - fTop <= 30 && looksLikeFooter(page, fTop)) footerTop = fTop - 2;
+  if (bands.length > 1) {
+    let j = bands.length - 1;
+    while (j > 0 && bands[j][0] - bands[j - 1][1] < 6) j--; // lines closer than 6pt belong together
+    const fTop = bands[j][0];
+    const inZone = fTop >= b[1] + (H - b[1]) * 0.85;
+    if (j > 0 && inZone && bands[bands.length - 1][1] - fTop <= 30 && looksLikeFooter(page, fTop)) footerTop = fTop - 2;
   }
   const body = footerTop === null ? els : els.filter((e) => e[1] < footerTop!);
   const contentBottom = Math.max(b[1], ...body.map((e) => e[3]));
@@ -945,14 +944,16 @@ function insertSpace(index: number, cut: number, gap: number) {
       ...(footerTop !== null ? slicePieces(src, footerTop, FAR, 0) : []), // footer stays at the bottom
     ]);
     if (spills) {
-      const spillBottom = Math.max(split + 1, ...body.filter((e) => e[1] >= split - 0.5).map((e) => e[3]));
-      flowOn(d, page, index, [{ top: split, bottom: Math.min(spillBottom, end), to: split + gap, src, pad: [1, 3] }], 0);
+      const spilled = body.filter((e) => e[1] >= split - 0.5 && e[1] < end);
+      const lines = contentBands(spilled);
+      const spillBottom = Math.max(split + 1, ...spilled.map((e) => e[3]));
+      flowOn(d, page, index, [{ top: lines[0]?.[0] ?? split, bottom: Math.min(spillBottom, end), to: split + gap, src, pad: [1, 3], lines }], 0);
     }
     return { newPage: spills };
   });
 }
 
-export interface Block { top: number; bottom: number }
+export interface Block { top: number; bottom: number; lines?: [number, number][] }
 type Move = Block & { to: number };
 
 function blocksOf(page: PDFPage) {
@@ -964,10 +965,14 @@ function blocksOf(page: PDFPage) {
   const isBreak = (g: number) => g > Math.max(lineGap * 1.8, lineGap + 4);
   const blocks: Block[] = [];
   bands.forEach((band, i) => {
-    if (i === 0 || isBreak(gaps[i - 1])) blocks.push({ top: band[0], bottom: band[1] });
-    else blocks[blocks.length - 1].bottom = Math.max(blocks[blocks.length - 1].bottom, band[1]);
+    if (i === 0 || isBreak(gaps[i - 1])) blocks.push({ top: band[0], bottom: band[1], lines: [[band[0], band[1]]] });
+    else {
+      const b = blocks[blocks.length - 1];
+      b.bottom = Math.max(b.bottom, band[1]);
+      b.lines!.push([band[0], band[1]]);
+    }
   });
-  return { blocks, limit, footerTop };
+  return { blocks, limit, footerTop, lineGap };
 }
 
 /**
@@ -975,7 +980,8 @@ function blocksOf(page: PDFPage) {
  * (runs of lines separated by more than normal line spacing). The footer is left out.
  */
 function pageBlocks(index: number): { blocks: Block[]; limit: number; footerTop: number | null } {
-  return blocksOf(loadPage(index));
+  const { blocks, limit, footerTop } = blocksOf(loadPage(index));
+  return { blocks, limit, footerTop };
 }
 
 /** Padding to draw around each block: a little breathing room, never into its neighbours. */
@@ -989,53 +995,88 @@ function blockPads(list: Block[]): Map<Block, [number, number]> {
   return pads;
 }
 
-interface Item extends Move { src: Piece[]; pad: [number, number] }
-
-/** Push items down where they'd overlap, keeping original spacing between neighbours. */
-function pushDown(items: Item[], incoming: Set<Item>): Item[] {
-  const sorted = [...items].sort((a, b) => a.to - b.to || (incoming.has(a) ? -1 : incoming.has(b) ? 1 : a.top - b.top));
-  let prev: Item | null = null;
-  for (const m of sorted) {
-    if (prev) {
-      const sameSource = prev.src === m.src && !incoming.has(prev) && !incoming.has(m) && prev.bottom <= m.top;
-      const gap = sameSource ? Math.max(4, m.top - prev.bottom) : 10;
-      m.to = Math.max(m.to, prev.to + (prev.bottom - prev.top) + gap);
-    }
-    prev = m;
-  }
-  return sorted;
-}
+interface Item extends Move { src: Piece[]; pad: [number, number]; lines?: [number, number][] }
 
 function canArrange(page: PDFPage) {
   try { pageFootprint(page); return true; } catch { return false; }
 }
 
 /**
- * Lay items out on a page at their `to` positions (footer kept). Anything that runs past the
- * bottom flows onto the top of the next page, pushing that page's content down (like a word
- * processor); only when there is no next page is a new one added.
+ * Split an item between two of its lines so the first part ends above `limit`.
+ * Returns null when not even its first line fits, or when it fits whole.
+ */
+function splitItem(m: Item, limit: number): [Item, Item] | null {
+  const lines = m.lines?.length ? m.lines : [[m.top, m.bottom] as [number, number]];
+  let last = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (m.to + (lines[i][1] - m.top) <= limit + 0.5) last = i;
+    else break;
+  }
+  if (last < 0 || last === lines.length - 1) return null;
+  const half = Math.max(0, (lines[last + 1][0] - lines[last][1]) / 2);
+  const first: Item = { ...m, bottom: lines[last][1], lines: lines.slice(0, last + 1), pad: [m.pad[0], Math.min(m.pad[1], half)] };
+  const rest: Item = {
+    ...m, top: lines[last + 1][0], lines: lines.slice(last + 1), to: m.to + (lines[last + 1][0] - m.top),
+    pad: [Math.min(m.pad[1], half), m.pad[1]],
+  };
+  return [first, rest];
+}
+
+/**
+ * Lay items out on a page at their `to` positions (footer kept). Whatever runs past the
+ * bottom is split between lines where possible, and the rest flows onto the top of the next
+ * page, pushing that page's content down (like a word processor); only when there is no next
+ * page is a new one added.
  */
 function layOut(d: PDFDocument, page: PDFPage, index: number, items: Item[], footerSrc: Piece[] | null, depth = 0): number {
-  const { footerTop, limit } = pageFootprint(page);
+  const { footerTop, limit, topMargin } = pageFootprint(page);
   const draw = (m: Item, to: number) => slicePieces(m.src, m.top - m.pad[0], m.bottom + m.pad[1], to - m.top);
   const placed = [...items].sort((a, b) => a.to - b.to);
   const here: Piece[] = [];
-  let k = 0;
-  for (; k < placed.length; k++) {
+  let rest: Item[] = [];
+  let placedAny = false;
+  for (let k = 0; k < placed.length; k++) {
     const m = placed[k];
-    if (m.to + (m.bottom - m.top) > limit + 0.5) break;
-    here.push(...draw(m, Math.max(0, m.to)));
+    if (m.to + (m.bottom - m.top) <= limit + 0.5) { here.push(...draw(m, Math.max(0, m.to))); placedAny = true; continue; }
+    const parts = splitItem(m, limit);
+    if (parts) {
+      here.push(...draw(parts[0], parts[0].to));
+      rest = [parts[1], ...placed.slice(k + 1)];
+    } else if (!placedAny && m.to <= topMargin + 1) {
+      // A single line taller than the page: place it anyway rather than spill forever.
+      here.push(...draw(m, m.to));
+      rest = placed.slice(k + 1);
+    } else {
+      rest = placed.slice(k);
+    }
+    break;
   }
   if (footerTop !== null && footerSrc) here.push(...slicePieces(footerSrc, footerTop, FAR, 0));
   writePieces(d, page, here);
-  return flowOn(d, page, index, placed.slice(k), depth);
+  return flowOn(d, page, index, rest, depth);
 }
 
-/** Continue overflowing items at the top of the following page (or new pages at the end). */
+/** The first line of text at or below `y` on a page. */
+function firstTextBelow(page: PDFPage, y: number) {
+  let best: { top: number; text: string } | null = null;
+  let cur = "", top = 0;
+  page.toStructuredText("").walk({
+    beginLine(b) { cur = ""; top = b[1]; },
+    onChar(c) { cur += c; },
+    endLine() { if (top >= y - 1 && cur.trim() && (!best || top < best.top)) best = { top, text: cur.trim() }; },
+  });
+  return (best as { top: number; text: string } | null)?.text ?? "";
+}
+
+/**
+ * Continue overflowing items at the top of the following page (or new pages at the end).
+ * The incoming content always comes first; the next page's own content moves down behind it
+ * as one piece, so reading order is kept.
+ */
 function flowOn(d: PDFDocument, page: PDFPage, index: number, over: Item[], depth: number): number {
   if (!over.length) return 0;
   const nextIndex = index + 1;
-  const next = nextIndex < d.countPages() && depth < 200 ? d.loadPage(nextIndex) : null;
+  const next = nextIndex < d.countPages() && depth < 500 ? d.loadPage(nextIndex) : null;
   const nextFoot = next && canArrange(next) ? pageFootprint(next) : null;
   const { topMargin } = nextFoot ?? pageFootprint(page);
 
@@ -1052,11 +1093,19 @@ function flowOn(d: PDFDocument, page: PDFPage, index: number, over: Item[], dept
 
   if (next && nextFoot) {
     const nSrc = pagePieces(d, next);
-    const nBlocks = blocksOf(next).blocks;
-    const pads = blockPads(nBlocks);
-    const own: Item[] = nBlocks.map((b) => ({ ...b, to: b.top, src: nSrc, pad: pads.get(b)! }));
-    const all = pushDown([...incoming, ...own], new Set(incoming));
-    return layOut(d, next, nextIndex, all, nSrc, depth + 1);
+    const info = blocksOf(next);
+    const pads = blockPads(info.blocks);
+    const own: Item[] = info.blocks.map((b) => ({ ...b, to: b.top, src: nSrc, pad: pads.get(b)! }));
+    if (own.length) {
+      const firstTop = Math.min(...own.map((o) => o.top));
+      // If the next page starts mid-sentence (it continues what we just moved), use normal line
+      // spacing; otherwise a paragraph gap.
+      const continues = /^[a-z(,.;:)\]]/.test(firstTextBelow(next, firstTop));
+      const gap = continues ? Math.max(2, info.lineGap) : Math.max(10, info.lineGap * 3);
+      const shift = Math.max(0, y + gap - firstTop);
+      for (const o of own) o.to = o.top + shift;
+    }
+    return layOut(d, next, nextIndex, [...incoming, ...own], nSrc, depth + 1);
   }
 
   // No following page to flow into: add one after this page.
@@ -1078,8 +1127,10 @@ function arrangeBlocks(index: number, moves: Move[]) {
     const page = d.loadPage(index);
     pageFootprint(page); // checks the page can be rearranged
     const src = pagePieces(d, page);
+    const known = blocksOf(page).blocks;
+    const linesFor = (m: Move) => known.find((b) => Math.abs(b.top - m.top) < 1.5 && Math.abs(b.bottom - m.bottom) < 1.5)?.lines;
     const pads = blockPads(moves);
-    const newPages = layOut(d, page, index, moves.map((m) => ({ ...m, src, pad: pads.get(m)! })), src);
+    const newPages = layOut(d, page, index, moves.map((m) => ({ ...m, src, pad: pads.get(m)!, lines: m.lines ?? linesFor(m) })), src);
     return { newPages };
   });
 }
@@ -1109,7 +1160,7 @@ function moveBlock(src: number, block: Block, dst: number, dstMoves: Move[], to:
     const dPads = blockPads(dstMoves);
     const items: Item[] = [
       ...dstMoves.map((m) => ({ ...m, src: dSrc, pad: dPads.get(m)! })),
-      { top: match.top, bottom: match.bottom, to, src: sSrc, pad: sPad },
+      { top: match.top, bottom: match.bottom, to, src: sSrc, pad: sPad, lines: match.lines },
     ];
     const newPages = layOut(d, dp, dst, items, dSrc);
     return { newPages };
