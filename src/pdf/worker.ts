@@ -760,6 +760,21 @@ function spaceCuts(index: number): { y: number; major: boolean }[] {
   return cuts;
 }
 
+/**
+ * A footer is a line or two of short text (a page number, "Page 3 of 5", a course code).
+ * A question or paragraph that happens to sit low on the page has long lines, so it isn't one.
+ */
+function looksLikeFooter(page: PDFPage, top: number) {
+  const lines: string[] = [];
+  let cur = "", bbox: Rect | null = null;
+  page.toStructuredText("").walk({
+    beginLine(b) { cur = ""; bbox = b as Rect; },
+    onChar(c) { cur += c; },
+    endLine() { if (bbox && bbox[1] >= top - 1 && cur.trim()) lines.push(cur.trim()); },
+  });
+  return lines.length <= 2 && lines.every((t) => t.length <= 40);
+}
+
 /** Where content sits on a page: body elements, a fixed footer (page number) and usable limits. */
 function pageFootprint(page: PDFPage) {
   const pobj = page.getObject();
@@ -778,7 +793,7 @@ function pageFootprint(page: PDFPage) {
   if (i < bands.length - 1) {
     const fTop = bands[i + 1][0];
     const gapAbove = i >= 0 ? fTop - bands[i][1] : Infinity;
-    if (gapAbove >= 12 && bands[bands.length - 1][1] - fTop <= 40) footerTop = fTop - 2;
+    if (gapAbove >= 12 && bands[bands.length - 1][1] - fTop <= 30 && looksLikeFooter(page, fTop)) footerTop = fTop - 2;
   }
   const body = footerTop === null ? els : els.filter((e) => e[1] < footerTop!);
   const contentBottom = Math.max(b[1], ...body.map((e) => e[3]));
