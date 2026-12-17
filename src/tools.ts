@@ -1,4 +1,4 @@
-import type { FontChoice, RGB } from "./pdf/types";
+import type { FontChoice, NoteKind, RGB } from "./pdf/types";
 
 export type Tool =
   | "select" | "editText" | "addText" | "highlight" | "underline" | "strikeout" | "ink" | "rect" | "ellipse"
@@ -15,6 +15,9 @@ export interface ToolOptions {
   italic: boolean;
   space: number; // points of answer space to insert
   keepFooters: boolean; // page numbers stay fixed when content moves
+  noteKind: NoteKind;
+  noteColor: RGB;
+  noteSize: number;
 }
 
 export const defaultOptions: ToolOptions = {
@@ -28,10 +31,13 @@ export const defaultOptions: ToolOptions = {
   italic: false,
   space: 144,
   keepFooters: true,
+  noteKind: "sticky",
+  noteColor: [1, 0.89, 0.48],
+  noteSize: 11,
 };
 
 export const DRAG_TOOLS: Tool[] = [
-  "highlight", "underline", "strikeout", "rect", "ellipse", "line", "arrow", "whiteout", "redact", "image", "signature",
+  "highlight", "underline", "strikeout", "rect", "ellipse", "line", "arrow", "whiteout", "redact", "image", "signature", "note",
 ];
 
 export function hexToRgb(hex: string): RGB {

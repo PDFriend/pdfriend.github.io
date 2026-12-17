@@ -1,10 +1,11 @@
-import { Trash2 } from "lucide-react";
+import { Pencil, Trash2 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { track } from "../lib/analytics";
 import { pdf } from "../pdf/client";
-import type { AnnotInfo, PageInfo, Point, Rect, TextLine, TextStyle, WidgetInfo } from "../pdf/types";
+import type { AnnotInfo, NoteStyle, PageInfo, Point, Rect, TextLine, TextStyle, WidgetInfo } from "../pdf/types";
 import { DRAG_TOOLS, hexToRgb, type Tool, type ToolOptions } from "../tools";
 import { BlockArranger } from "./BlockArranger";
+import { NoteEditor } from "./NoteEditor";
 import { TextEditor } from "./TextEditor";
 
 export interface PendingImage {
@@ -25,12 +26,13 @@ interface Props {
   pendingImage: PendingImage | null;
   run: (fn: () => Promise<unknown>, busy?: string) => Promise<boolean>;
   onNeedImage: () => void;
+  onNoteStyle: (s: NoteStyle) => void;
 }
 
 type Editing =
   | { kind: "line"; line: TextLine }
   | { kind: "new"; at: Point }
-  | { kind: "note"; at: Point };
+  | { kind: "note"; at: Point; width: number; existing?: { index: number; text: string; style: NoteStyle } };
 
 function spaceLabel(pt: number) {
   const inches = pt / 72;
@@ -62,6 +64,8 @@ export const PageView = memo(function PageView(p: Props) {
   const [selAnnot, setSelAnnot] = useState<number | null>(null);
   const [cuts, setCuts] = useState<{ y: number; major: boolean }[]>([]);
   const [spaceAt, setSpaceAt] = useState<number | null>(null);
+  // Moving a sticky note with the Select tool.
+  const [noteDrag, setNoteDrag] = useState<{ index: number; dx: number; dy: number } | null>(null);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -126,8 +130,6 @@ export const PageView = memo(function PageView(p: Props) {
       setInk([pt]);
     } else if (tool === "addText") {
       setEditing({ kind: "new", at: pt });
-    } else if (tool === "note") {
-      setEditing({ kind: "note", at: pt });
     } else if (tool === "select") {
       setSelAnnot(null);
     } else if (tool === "space") {
@@ -183,6 +185,13 @@ export const PageView = memo(function PageView(p: Props) {
       case "redact":
         if (!tiny) p.run(() => pdf.redact(index, r), "Redacting");
         break;
+      case "note": {
+        // Click for a standard-width note, or drag across to choose its width.
+        const width = Math.min(page.width - 16, tiny ? 180 : Math.max(80, r[2] - r[0]));
+        const start: Point = tiny ? a : [r[0], r[1]];
+        setEditing({ kind: "note", at: clampNote(start, width, 40), width });
+        break;
+      }
       case "image": case "signature": {
         const img = p.pendingImage!;
         const aspect = img.height / img.width;
@@ -212,9 +221,51 @@ export const PageView = memo(function PageView(p: Props) {
       if (!same) { track("edit-text"); p.run(() => pdf.editLine(index, l.id, text, style)); }
     } else if (ed.kind === "new") {
       if (text.trim()) p.run(() => pdf.addText(index, ed.at, text, style));
-    } else if (text.trim()) {
-      p.run(() => pdf.addAnnot(index, { kind: "note", point: ed.at, text, color: hexToRgb(p.opts.color) }));
     }
+  };
+
+  // Keep a note (top-left `at`, given size in points) inside the page.
+  const clampNote = (at: Point, w: number, h: number): Point => [
+    Math.min(Math.max(4, at[0]), Math.max(4, page.width - w - 8)),
+    Math.min(Math.max(4, at[1]), Math.max(4, page.height - h - 8)),
+  ];
+
+  const noteStyle = (): NoteStyle => ({ kind: p.opts.noteKind, color: p.opts.noteColor, size: p.opts.noteSize });
+  const commitNote = (text: string, style: NoteStyle) => {
+    const ed = editing;
+    setEditing(null);
+    if (ed?.kind !== "note") return;
+    p.onNoteStyle(style); // the next note starts with the same look
+    if (ed.existing) p.run(() => pdf.updateNote(index, ed.existing!.index, text, style));
+    else { track("note"); p.run(() => pdf.addNote(index, ed.at, ed.width, text, style)); }
+  };
+  const editNote = (a: AnnotInfo) => {
+    if (!a.note) return;
+    const shadow = a.note.kind === "sticky" ? 3 : 0;
+    setSelAnnot(null);
+    setEditing({ kind: "note", at: [a.rect[0], a.rect[1]], width: a.rect[2] - a.rect[0] - shadow, existing: { index: a.index, text: a.contents, style: a.note } });
+  };
+
+  // Drag a sticky note to move it (Select tool).
+  const startNoteDrag = (e: React.PointerEvent, a: AnnotInfo) => {
+    const start = toPt(e);
+    let dx = 0, dy = 0;
+    const move = (ev: PointerEvent) => {
+      const q = toPt(ev);
+      dx = q[0] - start[0]; dy = q[1] - start[1];
+      setNoteDrag({ index: a.index, dx, dy });
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setNoteDrag(null);
+      if (Math.hypot(dx, dy) > 2 && a.note) {
+        const to = clampNote([a.rect[0] + dx, a.rect[1] + dy], a.rect[2] - a.rect[0], a.rect[3] - a.rect[1]);
+        p.run(() => pdf.updateNote(index, a.index, a.contents, a.note!, to));
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
   };
 
   const s = scale;
@@ -254,19 +305,25 @@ export const PageView = memo(function PageView(p: Props) {
           )
         ))}
 
-        {tool === "select" && annots.map((a) => (
-          <div key={a.index} className={`annot-box ${selAnnot === a.index ? "sel" : ""}`} style={box(a.rect)}
-            title={a.contents || a.type}
-            onPointerDown={(e) => { e.stopPropagation(); setSelAnnot(a.index); }}>
-            {selAnnot === a.index && (
-              <button className="annot-del" title="Delete annotation"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => p.run(() => pdf.deleteAnnot(index, a.index))}>
-                <Trash2 size={13} /> {a.type}
-              </button>
-            )}
-          </div>
-        ))}
+        {tool === "select" && annots.map((a) => {
+          const moving = noteDrag?.index === a.index;
+          const r: Rect = moving ? [a.rect[0] + noteDrag!.dx, a.rect[1] + noteDrag!.dy, a.rect[2] + noteDrag!.dx, a.rect[3] + noteDrag!.dy] : a.rect;
+          return (
+            <div key={a.index} className={`annot-box ${selAnnot === a.index ? "sel" : ""} ${a.note ? "is-note" : ""} ${moving ? "moving" : ""}`} style={box(r)}
+              title={a.note ? "Drag to move · double-click to edit" : a.contents || a.type}
+              onPointerDown={(e) => { e.stopPropagation(); setSelAnnot(a.index); if (a.note) startNoteDrag(e, a); }}
+              onDoubleClick={() => editNote(a)}>
+              {selAnnot === a.index && !moving && (
+                <div className="annot-actions" onPointerDown={(e) => e.stopPropagation()}>
+                  {a.note && <button onClick={() => editNote(a)}><Pencil size={13} /> Edit</button>}
+                  <button className="danger" onClick={() => p.run(() => pdf.deleteAnnot(index, a.index))}>
+                    <Trash2 size={13} /> {a.note ? "Delete note" : `Delete ${a.type.toLowerCase()}`}
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
 
         {tool === "forms" && widgets.map((w) => (
           <FormField key={w.index} w={w} style={box(w.rect)} scale={s}
@@ -308,8 +365,10 @@ export const PageView = memo(function PageView(p: Props) {
             onCommit={commitEdit} onCancel={() => setEditing(null)} />
         )}
         {editing?.kind === "note" && (
-          <TextEditor at={editing.at} minWidth={160} scale={1} plain initialText="" initialStyle={textStyle()} allowOriginal={false}
-            onCommit={commitEdit} onCancel={() => setEditing(null)} />
+          <NoteEditor at={editing.at} width={editing.width} scale={s}
+            initialText={editing.existing?.text ?? ""} initialStyle={editing.existing?.style ?? noteStyle()}
+            onCommit={commitNote} onCancel={() => setEditing(null)}
+            onDelete={editing.existing ? () => { const i = editing.existing!.index; setEditing(null); p.run(() => pdf.deleteAnnot(index, i)); } : undefined} />
         )}
       </div>
       <div className="page-num">{index + 1}</div>

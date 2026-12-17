@@ -52,6 +52,14 @@ export interface AnnotInfo {
   type: string;
   rect: Rect;
   contents: string;
+  note?: NoteStyle; // set for sticky notes made here (they can be edited and moved)
+}
+
+export type NoteKind = "sticky" | "box";
+export interface NoteStyle {
+  kind: NoteKind;
+  color: RGB;
+  size: number;
 }
 
 export interface WidgetInfo {

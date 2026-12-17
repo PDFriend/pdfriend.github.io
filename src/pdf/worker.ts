@@ -3,6 +3,7 @@
 import * as mupdf from "mupdf";
 import type * as MuPDF from "mupdf";
 import type {
+  NoteStyle,
   AnnotInfo, AnnotRequest, DocInfo, DocxBlock, DocxPage, DocxRun, OcrWord, OutFile, OutlineNode,
   Point, Rect, RGB, SaveOptions, SearchHit, TextLine, TextStyle, WidgetInfo,
 } from "./types";
@@ -558,8 +559,113 @@ function addAnnot(index: number, req: AnnotRequest) {
 
 function listAnnots(index: number): AnnotInfo[] {
   return loadPage(index).getAnnotations()
-    .map((a, i) => ({ index: i, type: a.getType(), rect: a.getBounds() as Rect, contents: safe(() => a.getContents(), "") }))
+    .map((a, i) => ({ index: i, type: a.getType(), rect: a.getBounds() as Rect, contents: safe(() => a.getContents(), ""), note: noteStyleOf(a) }))
     .filter((a) => a.type !== "Popup" && a.type !== "Link");
+}
+
+// ---------------------------------------------------------------- sticky notes
+
+/** The style of a sticky note made here, or undefined for any other annotation. */
+function noteStyleOf(a: MuPDF.PDFAnnotation): NoteStyle | undefined {
+  const m = a.getObject().get("PDFriendNote");
+  if (!m.isDictionary()) return undefined;
+  const c = m.get("C");
+  const color: RGB = c.isArray() ? [c.get(0).asNumber(), c.get(1).asNumber(), c.get(2).asNumber()] : [1, 0.9, 0.45];
+  return { kind: m.get("K").asName() === "box" ? "box" : "sticky", color, size: m.get("S").isNumber() ? m.get("S").asNumber() : 11 };
+}
+
+/** Wrap text into lines that fit `width` points in the given font and size. */
+function wrapText(font: Font, size: number, text: string, width: number): string[] {
+  const w = (s: string) => [...s].reduce((n, ch) => n + font.advanceGlyph(font.encodeCharacter(ch)), 0) * size;
+  const out: string[] = [];
+  for (const para of text.replace(/\r/g, "").split("\n")) {
+    let line = "";
+    for (const word of para.split(/(\s+)/)) {
+      if (!word) continue;
+      const tryLine = line + word;
+      if (w(tryLine.trimEnd()) <= width || !line.trim()) {
+        // A single word wider than the note is broken by characters.
+        if (!line.trim() && w(word) > width) {
+          let chunk = "";
+          for (const ch of word) { if (w(chunk + ch) > width && chunk) { out.push(chunk); chunk = ""; } chunk += ch; }
+          line = chunk;
+        } else line = tryLine;
+      } else {
+        out.push(line.trimEnd());
+        line = word.trimStart();
+      }
+    }
+    out.push(line.trimEnd());
+  }
+  return out;
+}
+
+/**
+ * Draw a note's look into its annotation: a paper-coloured square with a folded corner and a
+ * soft shadow ("sticky"), or an outlined text box ("box"). The text wraps to the note's width,
+ * and the note grows to fit it. `at` is the top-left corner in page space.
+ */
+function drawNote(d: PDFDocument, a: MuPDF.PDFAnnotation, at: Point, width: number, text: string, style: NoteStyle) {
+  const font = base14("sans", false, false);
+  const pad = 9, size = style.size, lead = size * 1.3;
+  const lines = wrapText(font, size, text, width - pad * 2);
+  const h = Math.max(size * 2 + pad * 2, lines.length * lead + pad * 2 - (lead - size));
+  const shadow = style.kind === "sticky" ? 3 : 0;
+  const W = width + shadow, Hh = h + shadow;
+  a.setRect([at[0], at[1], at[0] + W, at[1] + Hh]);
+  a.setContents(text);
+  a.setDefaultAppearance("Helv", size, [0.17, 0.13, 0.1]);
+  a.setColor(style.color);
+  a.update(); // let MuPDF write its own fields first; our drawing below replaces its appearance
+
+  const fontObj = fontRef(d, font);
+  const gs = d.addObject({ Type: "ExtGState", ca: 0.18 });
+  const [r, g, bl] = style.color;
+  const darker = style.color.map((v) => num(v * 0.82)).join(" ");
+  let ops = "";
+  // Form space: origin bottom-left, y up. The note body sits above the shadow offset.
+  const top = Hh;
+  if (style.kind === "sticky") {
+    const fold = 14;
+    ops += `q /GS0 gs 0 0 0 rg ${shadow} 0 ${num(width)} ${num(h)} re f Q\n`;
+    ops += `${num(r)} ${num(g)} ${num(bl)} rg 0 ${num(top)} m ${num(width)} ${num(top)} l ${num(width)} ${num(shadow + fold)} l ${num(width - fold)} ${shadow} l 0 ${shadow} l h f\n`;
+    ops += `${darker} rg ${num(width)} ${num(shadow + fold)} m ${num(width - fold)} ${num(shadow + fold)} l ${num(width - fold)} ${shadow} l h f\n`;
+    ops += `${darker} RG 0.6 w 0.3 ${num(top - 0.3)} m ${num(width - 0.3)} ${num(top - 0.3)} l ${num(width - 0.3)} ${num(shadow + fold)} l ${num(width - fold)} ${num(shadow + 0.3)} l 0.3 ${num(shadow + 0.3)} l h S\n`;
+  } else {
+    const bc = style.color.every((v) => v > 0.6) ? style.color.map((v) => v * 0.62) : style.color;
+    ops += `1 1 1 rg ${bc.map(num).join(" ")} RG 1.2 w 0.6 0.6 ${num(width - 1.2)} ${num(h - 1.2)} re B\n`;
+  }
+  ops += `BT /F0 ${num(size)} Tf 0.17 0.13 0.1 rg\n`;
+  lines.forEach((ln, i) => {
+    const hex = [...ln].map((ch) => Math.max(0, font.encodeCharacter(ch)).toString(16).padStart(4, "0")).join("");
+    ops += `1 0 0 1 ${pad} ${num(top - pad - size * 0.85 - i * lead)} Tm <${hex}> Tj\n`;
+  });
+  ops += "ET\n";
+  a.setAppearance(null, null, mupdf.Matrix.identity, [0, 0, W, Hh], { Font: { F0: fontObj }, ExtGState: { GS0: gs } }, ops);
+
+  const meta = d.newDictionary();
+  meta.put("K", d.newName(style.kind));
+  meta.put("C", style.color);
+  meta.put("S", size);
+  a.getObject().put("PDFriendNote", meta);
+}
+
+function addNote(index: number, at: Point, width: number, text: string, style: NoteStyle) {
+  return op("Sticky note", index, (d) => {
+    const a = d.loadPage(index).createAnnotation("FreeText");
+    drawNote(d, a, at, Math.max(60, width), text, style);
+  });
+}
+
+/** Change a sticky note's text, look or position (`at` = new top-left; omit to keep it). */
+function updateNote(index: number, annotIndex: number, text: string, style: NoteStyle, at?: Point, width?: number) {
+  return op("Edit note", index, (d) => {
+    const a = d.loadPage(index).getAnnotations()[annotIndex];
+    if (!a || a.getType() !== "FreeText") throw new Error("That note no longer exists.");
+    const r = a.getRect();
+    const shadow = (noteStyleOf(a)?.kind ?? "sticky") === "sticky" ? 3 : 0;
+    drawNote(d, a, at ?? [r[0], r[1]], width ?? r[2] - r[0] - shadow, text, style);
+  });
 }
 
 function deleteAnnot(index: number, annotIndex: number) {
@@ -1491,7 +1597,7 @@ const api = {
   addAnnot, listAnnots, deleteAnnot, listWidgets, setWidget, rotatePages, deletePages, reorder,
   insertBlank, duplicatePage, mergeIn, extract, search, watermark, pageNumbers, addOcrLayer,
   getMetadata, setMetadata, save, exportImages, exportText, exportHtml, exportSvg, docxModel,
-  anyToPdf, undo, redo, rename, spaceCuts, insertSpace, pageBlocks, arrangeBlocks, moveBlock, sessionBytes, setKeepFooters,
+  anyToPdf, undo, redo, rename, addNote, updateNote, spaceCuts, insertSpace, pageBlocks, arrangeBlocks, moveBlock, sessionBytes, setKeepFooters,
 };
 export type WorkerApi = typeof api;
 

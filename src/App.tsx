@@ -2,7 +2,7 @@ import {
   ArrowRight, Circle, Download, Eraser, FolderOpen, Highlighter, Image as ImageIcon, LayoutGrid,
   Minus, MousePointer2, MoveUpRight, PenLine, PenTool, Plus, Printer, Redo2, Search, ShieldOff, Signature,
   Square, SquarePen, StickyNote, Strikethrough, TextCursorInput, Type, Underline, Undo2, X, type LucideIcon,
-  Moon, Sun, BetweenHorizontalStart, MoveVertical,
+  Moon, Sun, BetweenHorizontalStart, MoveVertical, PanelLeft,
 } from "lucide-react";
 import "@fontsource-variable/fraunces/soft.css";
 import "@fontsource-variable/fraunces/soft-italic.css";
@@ -13,6 +13,7 @@ import { PasswordPrompt, SaveDialog } from "./components/Modal";
 import { isDraggingBlock } from "./components/BlockArranger";
 import { EditDemo } from "./components/EditDemo";
 import { Toolbox } from "./components/Toolbox";
+import { NOTE_COLORS } from "./components/NoteEditor";
 import { PageView, type PendingImage } from "./components/PageView";
 import { Sidebar } from "./components/Sidebar";
 import { SignaturePad } from "./components/SignaturePad";
@@ -22,7 +23,7 @@ import { download, OPENABLE, pickFiles, readFile } from "./lib/files";
 import { clearSession, loadSession, saveSession } from "./lib/session";
 import { pdf, warmUp } from "./pdf/client";
 import type { DocInfo, Rect, SearchHit } from "./pdf/types";
-import { defaultOptions, type Tool, type ToolOptions } from "./tools";
+import { defaultOptions, rgbToHex, type Tool, type ToolOptions } from "./tools";
 
 const TOOLBAR: ({ id: Tool; label: string; icon: LucideIcon; key?: string } | "sep")[] = [
   { id: "select", label: "Select & delete annotations", icon: MousePointer2, key: "v" },
@@ -57,13 +58,13 @@ const HINTS: Partial<Record<Tool, string>> = {
   underline: "Drag across the text to underline.",
   strikeout: "Drag across the text to strike out.",
   ink: "Draw freely on the page.",
-  note: "Click to place a sticky note.",
+  note: "Click to place a note and start typing, or drag across to choose its width. With the Select tool you can move, edit or delete notes.",
   image: "Click or drag on the page to place the image.",
   signature: "Click or drag on the page to place your signature.",
   forms: "Type into the highlighted fields. Values are saved into the PDF.",
   whiteout: "Drag a box to cover content with white.",
   redact: "Drag a box. Everything under it is permanently removed: text, images and graphics.",
-  select: "Click an annotation to select it, then delete it.",
+  select: "Click an annotation to select it. Drag sticky notes to move them; double-click to edit.",
   arrange: "Drag a question or paragraph up or down. Others only move if they'd overlap; drop it above another to reorder. Arrow keys nudge.",
   space: "Hover between questions and click to open up blank space (hold Shift to pick any line). Anything that no longer fits moves onto a new page.",
 };
@@ -96,6 +97,13 @@ export default function App() {
   const [toolsOpen, setToolsOpen] = useState<ToolId | true | null>(null);
   const [pwPrompt, setPwPrompt] = useState<{ bytes: Uint8Array; name: string; wrong: boolean } | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [pagesOpen, setPagesOpen] = useState(() => {
+    try { const v = localStorage.getItem("pagesPanel"); if (v) return v === "open"; } catch { /* storage blocked */ }
+    return window.innerWidth > 1000;
+  });
+  useEffect(() => { try { localStorage.setItem("pagesPanel", pagesOpen ? "open" : "closed"); } catch { /* storage blocked */ } }, [pagesOpen]);
+  // A short tip about the chosen tool, shown briefly at the bottom of the page area.
+  const [hintFor, setHintFor] = useState<Tool | null>(null);
   const [saveOpen, setSaveOpen] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try { return localStorage.getItem("theme") === "dark" ? "dark" : "light"; } catch { return "light"; }
@@ -105,6 +113,11 @@ export default function App() {
   const savePending = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    setHintFor(tool);
+    const t = setTimeout(() => setHintFor(null), 7000);
+    return () => clearTimeout(t);
+  }, [tool]);
   useEffect(() => { warmUp().catch((e) => setToastMsg(e.message)); initAnalytics(); }, []);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -323,7 +336,7 @@ export default function App() {
   const activeFlat = flatHits[activeHit];
   const pendingUrl = useMemo(() => pending ? URL.createObjectURL(new Blob([pending.bytes as BlobPart])) : "", [pending]);
 
-  const showOpts = ["addText", "ink", "rect", "ellipse", "line", "arrow", "underline", "strikeout", "highlight", "note"].includes(tool);
+  const showOpts = ["addText", "ink", "rect", "ellipse", "line", "arrow", "underline", "strikeout", "highlight"].includes(tool);
 
   return (
     <div className="app"
@@ -372,79 +385,101 @@ export default function App() {
       {!doc ? (
         <Welcome onOpen={() => openFile()} onBlank={async () => setDoc(await pdf.newBlank())} onTool={(t) => setToolsOpen(t)} busy={!!busy} />
       ) : (
-        <div className="workspace">
-          <nav className="toolbar" aria-label="Editing tools">
-            {TOOLBAR.map((t, i) => t === "sep" ? <span key={i} className="sep" /> : (
-              <button key={t.id} className={tool === t.id ? "on" : ""} onClick={() => chooseTool(t.id)}
-                title={`${t.label}${t.key ? ` (${t.key.toUpperCase()})` : ""}`} aria-label={t.label}>
+        <div className="editor">
+          <div className="docs-toolbar" role="toolbar" aria-label="Editing tools">
+            <button className={`tb ${pagesOpen ? "on" : ""}`} onClick={() => setPagesOpen(!pagesOpen)} title={pagesOpen ? "Hide pages" : "Show pages"} aria-label="Pages panel">
+              <PanelLeft size={18} />
+            </button>
+            <span className="tb-sep" />
+            {TOOLBAR.map((t, i) => t === "sep" ? <span key={i} className="tb-sep" /> : (
+              <button key={t.id} className={`tb ${tool === t.id ? "on" : ""}`} onClick={() => chooseTool(t.id)}
+                title={`${t.label}${t.key ? ` (${t.key.toUpperCase()})` : ""}`} aria-label={t.label} aria-pressed={tool === t.id}>
                 <t.icon size={18} />
               </button>
             ))}
-          </nav>
-          <Sidebar doc={doc} current={current} selected={selected} setSelected={setSelected} goTo={goTo} run={run} hits={hits}
-            onExtract={async (pages) => {
-              setBusy("Extracting");
-              try { download(doc.name.replace(/\.pdf$/i, "") + "-pages.pdf", await pdf.extract([...pages].sort((a, b) => a - b)), "application/pdf"); }
-              finally { setBusy(null); }
-            }} />
-          <main className="main">
-            <div className="optbar">
-              <span className="hint-text">{HINTS[tool] ?? ""}</span>
-              {showOpts && (
-                <div className="opts">
+            {(showOpts || tool === "note" || tool === "space" || tool === "arrange" || ((tool === "image" || tool === "signature") && pending?.kind === tool)) && <span className="tb-sep" />}
+            <div className="tb-opts">
+              {showOpts && tool !== "note" && (
+                <>
                   {tool === "highlight" ? (
                     <input type="color" value={opts.highlight} onChange={(e) => setOpts({ ...opts, highlight: e.target.value })} title="Highlight colour" />
                   ) : (
                     <input type="color" value={opts.color} onChange={(e) => setOpts({ ...opts, color: e.target.value })} title="Colour" />
                   )}
                   {["ink", "rect", "ellipse", "line", "arrow"].includes(tool) && (
-                    <label>Width <input type="range" min={0.5} max={12} step={0.5} value={opts.width} onChange={(e) => setOpts({ ...opts, width: +e.target.value })} /></label>
+                    <label title="Line width"><span className="lbl-sm">Width</span><input type="range" min={0.5} max={12} step={0.5} value={opts.width} onChange={(e) => setOpts({ ...opts, width: +e.target.value })} /></label>
                   )}
                   {(tool === "rect" || tool === "ellipse") && (
                     <label><input type="checkbox" checked={opts.fill} onChange={(e) => setOpts({ ...opts, fill: e.target.checked })} /> Fill</label>
                   )}
                   {tool === "addText" && (
                     <>
-                      <select value={opts.font} onChange={(e) => setOpts({ ...opts, font: e.target.value as ToolOptions["font"] })}>
+                      <select value={opts.font} onChange={(e) => setOpts({ ...opts, font: e.target.value as ToolOptions["font"] })} title="Font">
                         <option value="sans">Sans</option><option value="serif">Serif</option><option value="mono">Mono</option>
                       </select>
                       <input type="number" min={4} max={200} value={opts.size} onChange={(e) => setOpts({ ...opts, size: +e.target.value || 12 })} title="Size" />
                     </>
                   )}
-                </div>
+                </>
+              )}
+              {tool === "note" && (
+                <>
+                  {NOTE_COLORS.map((c) => (
+                    <button key={c.name} className={`swatch ${rgbToHex(c.rgb) === rgbToHex(opts.noteColor) ? "on" : ""}`} style={{ background: rgbToHex(c.rgb) }}
+                      title={c.name} aria-label={`${c.name} note`} onClick={() => setOpts({ ...opts, noteColor: c.rgb })} />
+                  ))}
+                  <span className="seg">
+                    <button className={opts.noteKind === "sticky" ? "on" : ""} onClick={() => setOpts({ ...opts, noteKind: "sticky" })}>Sticky</button>
+                    <button className={opts.noteKind === "box" ? "on" : ""} onClick={() => setOpts({ ...opts, noteKind: "box" })}>Box</button>
+                  </span>
+                </>
+              )}
+              {tool === "space" && (
+                <label title="How much space to add"><input type="number" min={0.25} max={9} step={0.25} value={opts.space / 72}
+                  onChange={(e) => setOpts({ ...opts, space: Math.min(9, Math.max(0.25, +e.target.value || 0.25)) * 72 })} /> in</label>
               )}
               {(tool === "space" || tool === "arrange") && (
-                <div className="opts">
-                  {tool === "space" && (
-                    <label>Space
-                      <input type="number" min={0.25} max={9} step={0.25} value={opts.space / 72}
-                        onChange={(e) => setOpts({ ...opts, space: Math.min(9, Math.max(0.25, +e.target.value || 0.25)) * 72 })} />
-                      inches
-                    </label>
-                  )}
-                  <label title="When on, page numbers and footers stay at the bottom of each page while content moves. Turn off if a line near the bottom won't move.">
-                    <input type="checkbox" checked={opts.keepFooters} onChange={(e) => setOpts({ ...opts, keepFooters: e.target.checked })} />
-                    Keep page numbers in place
-                  </label>
-                </div>
+                <label title="When on, page numbers and footers stay at the bottom of each page while content moves. Turn off if a line near the bottom won't move.">
+                  <input type="checkbox" checked={opts.keepFooters} onChange={(e) => setOpts({ ...opts, keepFooters: e.target.checked })} />
+                  Keep page numbers
+                </label>
               )}
               {(tool === "image" || tool === "signature") && pending?.kind === tool && (
-                <div className="opts">
+                <>
                   <img className="pending-preview" src={pendingUrl} alt="" />
-                  <button onClick={() => (tool === "signature" ? setSigOpen(true) : chooseTool("image"))}>Change</button>
-                </div>
+                  <button className="tb-text" onClick={() => (tool === "signature" ? setSigOpen(true) : chooseTool("image"))}>Change</button>
+                </>
               )}
             </div>
-            <div className="scroller" ref={scrollRef} onScroll={onScroll}>
-              {doc.pages.map((pg, i) => (
-                <PageView key={i} index={i} page={pg} scale={scale} tool={tool} opts={opts}
-                  hits={hitsByPage.get(i) ?? []}
-                  activeHit={activeFlat?.page === i ? flatHits.slice(0, activeHit).filter((h) => h.page === i).length : -1}
-                  pendingImage={pending?.kind === tool ? pending : null} run={run}
-                  onNeedImage={() => (tool === "signature" ? setSigOpen(true) : chooseTool("image"))} />
-              ))}
-            </div>
-          </main>
+          </div>
+          <div className="workspace">
+            {pagesOpen && (
+              <Sidebar doc={doc} current={current} selected={selected} setSelected={setSelected} goTo={goTo} run={run} hits={hits}
+                onExtract={async (pages) => {
+                  setBusy("Extracting");
+                  try { download(doc.name.replace(/\.pdf$/i, "") + "-pages.pdf", await pdf.extract([...pages].sort((a, b) => a - b)), "application/pdf"); }
+                  finally { setBusy(null); }
+                }} />
+            )}
+            <main className="main">
+              <div className="scroller" ref={scrollRef} onScroll={onScroll}>
+                {doc.pages.map((pg, i) => (
+                  <PageView key={i} index={i} page={pg} scale={scale} tool={tool} opts={opts}
+                    hits={hitsByPage.get(i) ?? []}
+                    activeHit={activeFlat?.page === i ? flatHits.slice(0, activeHit).filter((h) => h.page === i).length : -1}
+                    pendingImage={pending?.kind === tool ? pending : null} run={run}
+                    onNeedImage={() => (tool === "signature" ? setSigOpen(true) : chooseTool("image"))}
+                    onNoteStyle={(st) => setOpts((o) => ({ ...o, noteKind: st.kind, noteColor: st.color, noteSize: st.size }))} />
+                ))}
+              </div>
+              {hintFor === tool && HINTS[tool] && (
+                <div className="hint-pill" role="status">
+                  {HINTS[tool]}
+                  <button className="icon" onClick={() => setHintFor(null)} aria-label="Dismiss tip"><X size={14} /></button>
+                </div>
+              )}
+            </main>
+          </div>
         </div>
       )}
 
